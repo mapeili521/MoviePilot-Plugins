@@ -24,7 +24,7 @@ class LocalNfoRefresh(_PluginBase):
     plugin_name = "本地 NFO 标题与简介更新"
     plugin_desc = "预览、修复或覆盖电影和分集标题与简介，定时复查缺失资料。"
     plugin_icon = "https://raw.githubusercontent.com/mapeili521/MoviePilot-Plugins/main/icons/LocalNfoRefresh.png"
-    plugin_version = "0.4.1"
+    plugin_version = "0.4.2"
     plugin_author = "mapeili521"
     author_url = "https://github.com/mapeili521"
     plugin_config_prefix = "localnforefresh_"
@@ -74,8 +74,11 @@ class LocalNfoRefresh(_PluginBase):
 
     def run(self, action="定时复查"):
         if not self.lock.acquire(blocking=False):
+            logger.warning(f"[本地NFO] {action} 已跳过，上一任务仍在运行")
             return
         rows = []
+        started = time.monotonic()
+        logger.info(f"[本地NFO] 开始 {action}")
         try:
             cfg = dict(self.cfg)
             if action == "测试 Emby 连接":
@@ -101,11 +104,16 @@ class LocalNfoRefresh(_PluginBase):
                 if writing and cfg.get("auto_clean", True) and cfg == self.cfg:
                     rows.insert(max(0, len(rows)-1), self.backup_report(cfg, True))
         except Exception as exc:
-            rows.append("任务中止：" + str(exc))
+            reason = str(exc) if isinstance(exc, (EmbyError, OSError, ValueError, re.error)) else type(exc).__name__
+            if isinstance(exc, requests.RequestException):
+                reason = "网络请求失败"
+            rows.append("任务中止：" + reason)
+            logger.error(f"[本地NFO] {rows[-1]}")
         finally:
             try:
                 self.save_data("report", rows[-300:] or ["本次没有到期条目"])
-                logger.info("本地 NFO 更新：%s", (rows or ["无到期条目"])[-1])
+                summary = rows[-1] if rows else "无到期条目"
+                logger.info(f"[本地NFO] {action} 结束，耗时 {time.monotonic()-started:.1f} 秒，{summary}")
                 if self.cfg.get("notify") and rows:
                     self.post_message(title=self.plugin_name, text=rows[-1])
             finally:
@@ -120,8 +128,15 @@ class LocalNfoRefresh(_PluginBase):
         limit = max(1, min(1000, int(cfg.get("limit") or 100)))
         now = time.time()
         candidates = {}
+        mode = "仅预览" if preview else "正式写入"
+        scan_errors = []
+        def walk_error(exc):
+            scan_errors.append(exc.filename)
+            logger.warning(f"[本地NFO] 无法扫描目录 {exc.filename}，错误码 {exc.errno}")
+
         for root in roots:
-            for directory, _, files in os.walk(root):
+            logger.info(f"[本地NFO] {mode} 扫描目录 {root}")
+            for directory, _, files in os.walk(root, onerror=walk_error):
                 for name in files:
                     path = Path(directory) / name
                     if path.suffix.lower() in EXT and not path.is_symlink():
@@ -136,7 +151,10 @@ class LocalNfoRefresh(_PluginBase):
         cache = {}
         batch = uuid.uuid4().hex
         modes = {f: cfg.get(f, "修复占位") for f in ("title", "plot")}
-        changed = waiting = errors = total = 0
+        eligible = sum(action != "定时复查" or not entry[0] for entry in pending)
+        planned = min(eligible, limit)
+        logger.info(f"[本地NFO] 发现 {len(pending)} 个文件，本轮计划 {planned}，未到期 {len(pending)-eligible}，超出上限 {eligible-planned}")
+        changed = waiting = errors = total = matched = written = unchanged = 0
         for future, _, _, _, key in pending:
             previous = state.get(key, {})
             if generation != self.generation or total >= limit:
@@ -145,19 +163,40 @@ class LocalNfoRefresh(_PluginBase):
                 continue
             total += 1
             delay = 86400
+            label = f"[本地NFO] [{total}/{planned}] {key}"
+            logger.info(f"{label} 开始识别")
+            stage = "本地识别"
             try:
                 path, old, root, endpoint = identify(Path(key), candidates[key], cfg.get("create"), mappings)
+                stage = "TMDB 查询"
+                logger.info(f"{label} 查询 TMDB {endpoint}")
                 if endpoint not in cache:
                     cache[endpoint] = self.lookup(endpoint, cfg, pattern)
+                matched += 1
+                stage = "字段比较"
+                logger.info(f"{label} TMDB 匹配成功 {endpoint}")
                 changes = update(root, cache[endpoint], modes, pattern, cfg.get("protect"))
                 unknown = any(modes[f] != "保留" and placeholder(root.findtext(f) or "", pattern) for f in modes)
                 if changes:
-                    if not preview and generation == self.generation:
+                    fields = "、".join({"title":"标题", "plot":"简介"}[f] for f in changes)
+                    if preview:
+                        logger.info(f"{label} 预览差异 {fields}，未写入")
+                    elif generation != self.generation:
+                        logger.warning(f"{label} 任务已停止，未写入")
+                        break
+                    else:
+                        stage = "NFO 写入"
                         data = etree.tostring(root.getroottree(), encoding="UTF-8", xml_declaration=True)
                         if cfg.get("backup", True):
                             self.backed_write(path, old, data, batch, cfg)
                         else:
                             atomic(path, data, old)
+                        stage = "NFO 回读"
+                        if path.read_bytes() != data:
+                            raise ValueError("写入后文件内容不一致")
+                        written += 1
+                        logger.info(f"{label} NFO 写入成功，回读一致，更新 {fields}，文件 {path.name}")
+                        stage = "Emby 入队"
                         manual_id = str(mappings.get(key, {}).get("emby_id") or "")
                         legacy = manual_id and cfg.get("emby_url") and cfg.get("emby_key")
                         if cfg.get("emby_sync") or legacy:
@@ -165,32 +204,43 @@ class LocalNfoRefresh(_PluginBase):
                             self.save_data("emby_queue", queue)
                     rows.append(key + " " + json.dumps(changes, ensure_ascii=False))
                     changed += 1
+                else:
+                    unchanged += 1
+                    logger.info(f"{label} 未更新：内容一致、远端无有效内容或策略保留")
                 if unknown:
+                    logger.info(f"{label} 仍有空缺或占位，等待复查")
                     waiting += 1
                     delay = min(cycle, max(86400, previous.get("delay", 0) * 2))
                 else:
                     delay = cycle
             except requests.HTTPError as exc:
                 code = exc.response.status_code
+                logger.warning(f"{label} TMDB HTTP {code}")
                 rows.append(f"{key}：TMDB HTTP {code}")
                 errors += 1
                 if code in (401, 403, 429) or code >= 500:
                     break
             except requests.RequestException:
+                logger.warning(f"{label} TMDB 网络异常，本轮提前结束")
                 rows.append("TMDB 网络异常，下次再试")
                 errors += 1
                 break
             except (ValueError, TypeError, OSError, etree.XMLSyntaxError) as exc:
                 errors += 1
-                rows.append(f"{key}：{exc}")
+                logger.warning(f"{label} {stage}失败：{exc}")
+                rows.append(f"{key}：{stage}失败：{exc}")
             if not preview or action == "定时复查":
                 state[key] = dict(due=now + delay, delay=delay)
         if not preview or action == "定时复查":
-            self.save_data("queue", {k:v for k,v in state.items() if k in candidates})
-        rows.append(f"{'预览' if preview else '执行'}：检查 {total}，差异 {changed}，待补 {waiting}，异常 {errors}")
-
+            self.save_data("queue", {k:v for k,v in state.items() if k in candidates or scan_errors})
+        summary = (f"{mode} 检查 {total}/{planned}，TMDB 匹配 {matched}，差异 {changed}，"
+                   f"写入成功 {written}，未更新 {unchanged}，待补 {waiting}，异常 {errors}，"
+                   f"目录错误 {len(scan_errors)}，未处理 {planned-total}")
+        logger.info(f"[本地NFO] {summary}")
+        rows.append(summary)
         if not preview and queue and generation == self.generation:
             self.refresh_batch(cfg, roots, rows, generation)
+            rows.append(summary + "；" + rows[-1])
 
     def refresh_batch(self, cfg, roots, rows, generation):
         queue = self.get_data("emby_queue") or {}
@@ -220,9 +270,11 @@ class LocalNfoRefresh(_PluginBase):
                     if item not in submitted:
                         client.refresh(item)
                         submitted.add(item)
+                    logger.info(f"[本地NFO] Emby 已接受刷新请求 ID={item} {key}")
                     rows.append(f"Emby 已接受刷新请求 {item}：{key}")
                 del queue[key]
             except (EmbyError, OSError) as exc:
+                logger.warning(f"[本地NFO] Emby 下批重试 {key}：{exc}")
                 rows.append(f"Emby 下批重试 {key}：{exc}")
                 queue[key] = queue.pop(key)
                 if str(exc) in ("Emby HTTP 401", "Emby HTTP 403", "Emby HTTP 429", "Emby 网络连接失败"):
