@@ -15,6 +15,7 @@ from app.sdk import scheduler
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 
+from .backups import limits, location, maintain, records, ID
 from .emby import Emby, EmbyError
 from .core import EXT, atomic, digest, identify, placeholder, priority, update
 
@@ -23,7 +24,7 @@ class LocalNfoRefresh(_PluginBase):
     plugin_name = "本地 NFO 标题与简介更新"
     plugin_desc = "预览、修复或覆盖电影和分集标题与简介，定时复查缺失资料。"
     plugin_icon = "https://raw.githubusercontent.com/mapeili521/MoviePilot-Plugins/main/icons/LocalNfoRefresh.png"
-    plugin_version = "0.3.0"
+    plugin_version = "0.4.0"
     plugin_author = "mapeili521"
     author_url = "https://github.com/mapeili521"
     plugin_config_prefix = "localnforefresh_"
@@ -78,6 +79,9 @@ class LocalNfoRefresh(_PluginBase):
                 names = Emby(cfg).libraries()
                 rows.append(f"Emby 连接成功，{len(names)} 个媒体库：" + "、".join(names))
                 return
+            if action in ("立即清理备份", "统计备份空间"):
+                rows.append(self.backup_report(cfg, action == "立即清理备份"))
+                return
             roots = [Path(s.strip()) for s in cfg.get("roots", "").splitlines() if s.strip()]
             if not roots or any(not r.is_absolute() or not r.is_dir() for r in roots):
                 raise ValueError("请填写 MP 容器内存在的绝对目录，每行一个")
@@ -87,7 +91,12 @@ class LocalNfoRefresh(_PluginBase):
             elif action == "撤销最近批次":
                 self.rollback(roots, rows)
             else:
+                writing = action == "立即写入" or (action == "定时复查" and cfg.get("write"))
+                if writing and cfg.get("auto_clean", True):
+                    limits(cfg)
                 self.scan(cfg, roots, action, rows)
+                if writing and cfg.get("auto_clean", True) and cfg == self.cfg:
+                    rows.insert(max(0, len(rows)-1), self.backup_report(cfg, True))
         except Exception as exc:
             rows.append("任务中止：" + str(exc))
         finally:
@@ -142,7 +151,10 @@ class LocalNfoRefresh(_PluginBase):
                 if changes:
                     if not preview and generation == self.generation:
                         data = etree.tostring(root.getroottree(), encoding="UTF-8", xml_declaration=True)
-                        self.backed_write(path, old, data, batch)
+                        if cfg.get("backup", True):
+                            self.backed_write(path, old, data, batch, cfg)
+                        else:
+                            atomic(path, data, old)
                         manual_id = str(mappings.get(key, {}).get("emby_id") or "")
                         legacy = manual_id and cfg.get("emby_url") and cfg.get("emby_key")
                         if cfg.get("emby_sync") or legacy:
@@ -241,23 +253,44 @@ class LocalNfoRefresh(_PluginBase):
                 break
         return result
 
-    def backed_write(self, path, old, data, batch):
-        directory = Path(self.get_data_path()) / "backups" / batch
+    def backup_root(self, cfg):
+        return location(self.get_data_path(), cfg.get("backup_dir") or "", type(self).__name__)
+
+    def backup_report(self, cfg, clean):
+        root = self.backup_root(cfg)
+        return f"{root} · " + maintain(root, cfg, self.get_data("last_batch"), clean)
+
+    def backed_write(self, path, old, data, batch, cfg):
+        directory = self.backup_root(cfg) / batch
+        if directory.is_symlink():
+            raise ValueError("备份批次目录异常")
         directory.mkdir(parents=True, exist_ok=True)
         key = uuid.uuid4().hex
         if old is not None:
             (directory / (key + ".bak")).write_bytes(old)
         journal = dict(path=str(path), after=digest(data), existed=old is not None)
         (directory / (key + ".json")).write_text(json.dumps(journal), encoding="utf-8")
+        try:
+            atomic(path, data, old)
+        except Exception:
+            (directory / (key + ".json")).unlink(missing_ok=True)
+            (directory / (key + ".bak")).unlink(missing_ok=True)
+            raise
         self.save_data("last_batch", batch)
-        atomic(path, data, old)
+        self.save_data("last_location", {"batch": batch, "root": str(directory.parent)})
 
     def rollback(self, roots, rows):
         batch = self.get_data("last_batch")
         if not batch:
             rows.append("没有可撤销的批次")
             return
-        directory = Path(self.get_data_path()) / "backups" / batch
+        saved = self.get_data("last_location") or {}
+        root = Path(self.get_data_path()) / "backups"
+        if saved.get("batch") == batch:
+            root = Path(saved["root"])
+        if not ID.fullmatch(batch) or root.is_symlink() or not records(root / batch):
+            raise ValueError("最近批次不完整或目录不可用，已停止撤销")
+        directory = root / batch
         for journal in directory.glob("*.json"):
             item = json.loads(journal.read_text())
             path = Path(item["path"])
@@ -273,7 +306,12 @@ class LocalNfoRefresh(_PluginBase):
             else:
                 path.unlink()
             journal.unlink()
+            journal.with_suffix(".bak").unlink(missing_ok=True)
             rows.append("已撤销：" + str(path))
+
+        if not any(directory.iterdir()):
+            directory.rmdir()
+            self.save_data("last_batch", "")
 
     def get_page(self):
         return [{"component":"pre", "props":{"style":"white-space:pre-wrap;overflow-wrap:anywhere"},
@@ -300,8 +338,15 @@ class LocalNfoRefresh(_PluginBase):
             ("test_emby","保存后测试 Emby 连接（结果见详情，优先执行）","VSwitch",{}),
             ("emby_url","可选 Emby API 地址（含 /emby）","VTextField",{}),
             ("emby_key","可选 Emby API Key，地址和密钥均留空时读取 MP","VTextField",{"type":"password"}),
+            ("backup","写入前备份 NFO（关闭后新写入无法撤销）","VSwitch",{}),
+            ("backup_dir","备份父目录（容器内路径，空白使用默认位置）","VTextField",{}),
+            ("auto_clean","正式写入任务结束后清理旧备份，保护最近批次","VSwitch",{}),
+            ("keep_days","保留天数","VTextField",{"type":"number","min":1}),
+            ("keep_batches","最多保留批次","VTextField",{"type":"number","min":1}),
+            ("keep_mb","备份容量上限（MiB）","VTextField",{"type":"number","min":1}),
             ("notify","通过 MP 发送运行摘要","VSwitch",{}),
-            ("action","保存后执行一次","VSelect",{"items":["","仅预览","立即写入","重试 Emby 刷新","撤销最近批次"]})]
+            ("action","保存后执行一次","VSelect",{"items":["","仅预览","立即写入","重试 Emby 刷新","统计备份空间","立即清理备份","撤销最近批次"]})]
         nodes = [{"component":comp,"props":dict(props, model=name, label=label)} for name,label,comp,props in fields]
-        return [{"component":"VForm","content":nodes}], dict(emby_sync=False, test_emby=False, enabled=False, write=False, title=modes[0],
+        return [{"component":"VForm","content":nodes}], dict(backup=True, auto_clean=True, backup_dir="", keep_days=7, keep_batches=10, keep_mb=500,
+                emby_sync=False, test_emby=False, enabled=False, write=False, title=modes[0],
                 plot=modes[0], cron="30 4 * * *", limit=100, recent=0, cycle=7, protect=False, pattern="", create=False, notify=False)
