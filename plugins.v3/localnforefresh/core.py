@@ -27,7 +27,30 @@ def missing(text):
         text.strip(), re.I))
 
 
-def update(root, remote, modes):
+def chinese(text):
+    return bool(re.search(r"[\u3400-\u9fff]", text)) and not re.search(r"[\u3040-\u30ff\uac00-\ud7af]", text)
+
+
+def placeholder(text, pattern):
+    return missing(text) or bool(pattern and pattern.fullmatch(text.strip()))
+
+
+def priority(path, state, now, days, cycle):
+    entry = state.get(path, {})
+    due = entry.get("due", 0)
+    if due and entry.get("delay"):
+        due = min(due, due - entry["delay"] + cycle)
+    modified = 0
+    if days:
+        try:
+            modified = os.stat(path).st_mtime
+        except OSError:
+            pass
+    recent = days and modified >= now - days * 86400
+    return due > now, 0 if recent else 1, due, -modified, path
+
+
+def update(root, remote, modes, pattern=None, protect=False):
     changes = {}
     for field, value in remote.items():
         mode = modes[field]
@@ -36,11 +59,18 @@ def update(root, remote, modes):
             raise ValueError("字段结构不明确：" + field)
         old = (nodes[0].text or "") if nodes else ""
         value = (value or "").strip()
-        if mode == "保留" or missing(value) or value == old:
+        if mode == "保留" or placeholder(value, pattern) or value == old:
             continue
         if mode == "只补空缺" and old.strip():
             continue
-        if mode == "修复占位" and not missing(old):
+        empty = placeholder(old, pattern)
+        if mode == "修复占位" and not empty:
+            continue
+        if mode in ("仅中文覆盖", "优先中文") and not chinese(value):
+            continue
+        if mode == "优先中文" and not empty and chinese(old):
+            continue
+        if field == "plot" and protect and not empty and len(value) < len(old.strip()):
             continue
         node = nodes[0] if nodes else etree.SubElement(root, field)
         node.text = value

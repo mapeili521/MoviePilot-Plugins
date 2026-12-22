@@ -28,3 +28,34 @@ class EpisodeRefresh(unittest.TestCase):
             with self.assertRaises(ValueError):
                 atomic(path, b"replacement", original)
             self.assertEqual(path.read_bytes(), b"external edit")
+
+    def test_language_and_quality(self):
+        import re
+        from core import parse
+        modes = {"title":"优先中文", "plot":"仅中文覆盖"}
+        root = parse("<movie><title>Old</title><plot>已有详细剧情介绍</plot></movie>".encode())
+        self.assertEqual(update(root, {"title":"归来","plot":"简介"}, modes, protect=True),
+                         {"title":["Old","归来"]})
+        self.assertFalse(update(root, {"title":"新标题","plot":"English"}, modes))
+        modes["title"] = "仅中文覆盖"
+        self.assertFalse(update(root, {"title":"私の旅"}, modes))
+        self.assertTrue(update(root, {"title":"新标题"}, modes))
+        pattern = re.compile("待定|新标题")
+        modes["title"] = "修复占位"
+        self.assertFalse(update(root, {"title":"待定"}, modes, pattern))
+        self.assertTrue(update(root, {"title":"正式标题"}, modes, pattern))
+
+    def test_priority_and_cycle(self):
+        from core import priority
+        with tempfile.TemporaryDirectory() as directory:
+            recent = Path(directory) / "new"
+            recent.touch()
+            now = recent.stat().st_mtime
+            old = Path(directory) / "old"
+            old.touch()
+            import os
+            os.utime(old, (now-864000, now-864000))
+            self.assertLess(priority(recent, {}, now, 7, 86400), priority(old, {}, now, 7, 86400))
+            state = {recent: {"due":now+86400, "delay":604800}}
+            self.assertFalse(priority(recent, state, now, 7, 86400)[0])
+            self.assertTrue(priority(recent, state, now, 7, 604800)[0])

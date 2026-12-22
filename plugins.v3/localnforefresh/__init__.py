@@ -1,4 +1,5 @@
 import json
+import re
 import os
 import threading
 import time
@@ -14,14 +15,14 @@ from app.sdk import scheduler
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 
-from .core import EXT, atomic, digest, identify, missing, update
+from .core import EXT, atomic, digest, identify, placeholder, priority, update
 
 
 class LocalNfoRefresh(_PluginBase):
     plugin_name = "本地 NFO 标题与简介更新"
     plugin_desc = "预览、修复或覆盖电影和分集标题与简介，定时复查缺失资料。"
     plugin_icon = "https://raw.githubusercontent.com/mapeili521/MoviePilot-Plugins/main/icons/LocalNfoRefresh.png"
-    plugin_version = "0.1.1"
+    plugin_version = "0.2.0"
     plugin_author = "mapeili521"
     author_url = "https://github.com/mapeili521"
     plugin_config_prefix = "localnforefresh_"
@@ -103,25 +104,31 @@ class LocalNfoRefresh(_PluginBase):
                     path = Path(directory) / name
                     if path.suffix.lower() in EXT and not path.is_symlink():
                         candidates[str(path)] = root
-        pending = sorted(candidates, key=lambda p: (state.get(p, {}).get("due", 0), p))
+        days = int(cfg.get("recent") or 0)
+        cycle = int(cfg.get("cycle") or 7) * 86400
+        if days not in (0, 7, 15, 30) or not 86400 <= cycle <= 365 * 86400:
+            raise ValueError("优先天数或复查周期不合法")
+        expression = (cfg.get("pattern") or "").strip()
+        pattern = re.compile(expression, re.I) if expression else None
+        pending = sorted(priority(p, state, now, days, cycle) for p in candidates)
         cache = {}
         batch = uuid.uuid4().hex
         modes = {f: cfg.get(f, "修复占位") for f in ("title", "plot")}
         changed = waiting = errors = total = 0
-        for key in pending:
+        for future, _, _, _, key in pending:
             previous = state.get(key, {})
             if generation != self.generation or total >= limit:
                 break
-            if action == "定时复查" and previous.get("due", 0) > now:
+            if action == "定时复查" and future:
                 continue
             total += 1
             delay = 86400
             try:
                 path, old, root, endpoint = identify(Path(key), candidates[key], cfg.get("create"), mappings)
                 if endpoint not in cache:
-                    cache[endpoint] = self.lookup(endpoint, cfg)
-                changes = update(root, cache[endpoint], modes)
-                unknown = any(modes[f] != "保留" and missing(root.findtext(f) or "") for f in modes)
+                    cache[endpoint] = self.lookup(endpoint, cfg, pattern)
+                changes = update(root, cache[endpoint], modes, pattern, cfg.get("protect"))
+                unknown = any(modes[f] != "保留" and placeholder(root.findtext(f) or "", pattern) for f in modes)
                 if changes:
                     if not preview and generation == self.generation:
                         data = etree.tostring(root.getroottree(), encoding="UTF-8", xml_declaration=True)
@@ -142,9 +149,9 @@ class LocalNfoRefresh(_PluginBase):
                     changed += 1
                 if unknown:
                     waiting += 1
-                    delay = min(7 * 86400, max(86400, previous.get("delay", 0) * 2))
+                    delay = min(cycle, max(86400, previous.get("delay", 0) * 2))
                 else:
-                    delay = 7 * 86400
+                    delay = cycle
             except requests.HTTPError as exc:
                 code = exc.response.status_code
                 rows.append(f"{key}：TMDB HTTP {code}")
@@ -164,7 +171,7 @@ class LocalNfoRefresh(_PluginBase):
             self.save_data("queue", {k:v for k,v in state.items() if k in candidates})
         rows.append(f"{'预览' if preview else '执行'}：检查 {total}，差异 {changed}，待补 {waiting}，异常 {errors}")
 
-    def lookup(self, endpoint, cfg):
+    def lookup(self, endpoint, cfg, pattern=None):
         token = cfg.get("token") or getattr(settings, "TMDB_API_KEY", "")
         if hasattr(token, "get_secret_value"):
             token = token.get_secret_value()
@@ -183,7 +190,7 @@ class LocalNfoRefresh(_PluginBase):
             resp.raise_for_status()
             obj = resp.json()
             for f, val in (("title", obj.get("name") or obj.get("title")), ("plot", obj.get("overview"))):
-                if not result[f] and val and not missing(val):
+                if not result[f] and val and not placeholder(val, pattern):
                     result[f] = val
             if all(result.values()):
                 break
@@ -228,11 +235,15 @@ class LocalNfoRefresh(_PluginBase):
                  "text":"\n".join(self.get_data("report") or ["尚无运行记录"])}]
 
     def get_form(self):
-        modes = ["修复占位", "只补空缺", "跟随覆盖", "保留"]
+        modes = ["修复占位", "只补空缺", "跟随覆盖", "仅中文覆盖", "优先中文", "保留"]
         fields = [
             ("enabled","启用定时任务","VSwitch",{}), ("write","允许定时写入","VSwitch",{}),
             ("roots","媒体根目录（容器内绝对路径，每行一个）","VTextarea",{}),
             ("title","标题策略","VSelect",{"items":modes}), ("plot","简介策略","VSelect",{"items":modes}),
+            ("protect","保护较长的已有简介","VSwitch",{}),
+            ("recent","优先检查最近修改的媒体（天，0 关闭）","VSelect",{"items":[0,7,15,30]}),
+            ("cycle","完整条目复查间隔（1–365 天）","VTextField",{}),
+            ("pattern","额外占位正则（完整匹配，多个用 | 分隔）","VTextField",{}),
             ("cron","北京时间 Cron","VTextField",{}), ("limit","每轮最多检查文件数","VTextField",{}),
             ("create","允许为可靠匹配创建 NFO","VSwitch",{}),
             ("token","TMDB 凭据（可留空以读取宿主 API Key）","VTextField",{"type":"password"}),
@@ -244,4 +255,4 @@ class LocalNfoRefresh(_PluginBase):
             ("action","保存后执行一次","VSelect",{"items":["","仅预览","立即写入","撤销最近批次"]})]
         nodes = [{"component":comp,"props":dict(props, model=name, label=label)} for name,label,comp,props in fields]
         return [{"component":"VForm","content":nodes}], dict(enabled=False, write=False, title=modes[0],
-                plot=modes[0], cron="30 4 * * *", limit=100, create=False, notify=False)
+                plot=modes[0], cron="30 4 * * *", limit=100, recent=0, cycle=7, protect=False, pattern="", create=False, notify=False)
