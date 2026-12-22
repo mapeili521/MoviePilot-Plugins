@@ -24,7 +24,7 @@ class LocalNfoRefresh(_PluginBase):
     plugin_name = "本地 NFO 标题与简介更新"
     plugin_desc = "预览、修复或覆盖电影和分集标题与简介，定时复查缺失资料。"
     plugin_icon = "https://raw.githubusercontent.com/mapeili521/MoviePilot-Plugins/main/icons/LocalNfoRefresh.png"
-    plugin_version = "0.4.0"
+    plugin_version = "0.4.1"
     plugin_author = "mapeili521"
     author_url = "https://github.com/mapeili521"
     plugin_config_prefix = "localnforefresh_"
@@ -41,10 +41,13 @@ class LocalNfoRefresh(_PluginBase):
         self.stop_service()
         self.cfg = dict(config or {})
         action = self.cfg.pop("action", "")
+        backup_action = self.cfg.pop("backup_action", "")
+        if backup_action in ("统计备份空间", "立即清理备份"):
+            action = backup_action
         if self.cfg.pop("test_emby", False):
             action = "测试 Emby 连接"
         if action:
-            self.update_config(dict(self.cfg, action="", test_emby=False))
+            self.update_config(dict(self.cfg, action="", backup_action="", test_emby=False))
             scheduler.add_plugin_once_job(type(self).__name__, "manual", self.run, "NFO 手动任务",
                                           delay_seconds=2, func_kwargs={"action": action})
 
@@ -320,7 +323,7 @@ class LocalNfoRefresh(_PluginBase):
     def get_form(self):
         modes = ["修复占位", "只补空缺", "跟随覆盖", "仅中文覆盖", "优先中文", "保留"]
         fields = [
-            ("enabled","启用定时任务","VSwitch",{}), ("write","允许定时写入","VSwitch",{}),
+            ("enabled",f"启用定时任务 · 插件 v{self.plugin_version}","VSwitch",{}), ("write","允许定时写入","VSwitch",{}),
             ("roots","媒体根目录（容器内绝对路径，每行一个）","VTextarea",{}),
             ("title","标题策略","VSelect",{"items":modes}), ("plot","简介策略","VSelect",{"items":modes}),
             ("protect","保护较长的已有简介","VSwitch",{}),
@@ -338,6 +341,8 @@ class LocalNfoRefresh(_PluginBase):
             ("test_emby","保存后测试 Emby 连接（结果见详情，优先执行）","VSwitch",{}),
             ("emby_url","可选 Emby API 地址（含 /emby）","VTextField",{}),
             ("emby_key","可选 Emby API Key，地址和密钥均留空时读取 MP","VTextField",{"type":"password"}),
+            ("backup_action","备份管理（保存后执行一次，优先于常规操作）","VSelect",
+             {"items":["","统计备份空间","立即清理备份"]}),
             ("backup","写入前备份 NFO（关闭后新写入无法撤销）","VSwitch",{}),
             ("backup_dir","备份父目录（容器内路径，空白使用默认位置）","VTextField",{}),
             ("auto_clean","正式写入任务结束后清理旧备份，保护最近批次","VSwitch",{}),
@@ -345,8 +350,8 @@ class LocalNfoRefresh(_PluginBase):
             ("keep_batches","最多保留批次","VTextField",{"type":"number","min":1}),
             ("keep_mb","备份容量上限（MiB）","VTextField",{"type":"number","min":1}),
             ("notify","通过 MP 发送运行摘要","VSwitch",{}),
-            ("action","保存后执行一次","VSelect",{"items":["","仅预览","立即写入","重试 Emby 刷新","统计备份空间","立即清理备份","撤销最近批次"]})]
+            ("action","保存后执行一次","VSelect",{"items":["","仅预览","立即写入","重试 Emby 刷新","撤销最近批次"]})]
         nodes = [{"component":comp,"props":dict(props, model=name, label=label)} for name,label,comp,props in fields]
-        return [{"component":"VForm","content":nodes}], dict(backup=True, auto_clean=True, backup_dir="", keep_days=7, keep_batches=10, keep_mb=500,
+        return [{"component":"VForm","content":nodes}], dict(backup_action="", backup=True, auto_clean=True, backup_dir="", keep_days=7, keep_batches=10, keep_mb=500,
                 emby_sync=False, test_emby=False, enabled=False, write=False, title=modes[0],
                 plot=modes[0], cron="30 4 * * *", limit=100, recent=0, cycle=7, protect=False, pattern="", create=False, notify=False)
