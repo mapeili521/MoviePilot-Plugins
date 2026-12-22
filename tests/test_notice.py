@@ -26,7 +26,10 @@ class NotificationTests(unittest.TestCase):
     def test_preview(self):
         n = Notice("仅预览")
         n.summary = "差异 1，写入成功 0"
-        self.assertFalse(n.render(dict(notify=True), 5, ""))
+        self.assertIn("差异 1", n.render(dict(notify=True), 5, ""))
+        self.assertFalse(n.render(dict(notify=True, preview_notice=False), 5, ""))
+        self.assertFalse(n.render({}, 5, ""))
+        self.assertEqual(Notice("测试通知").render({}, 0, "test"), "test")
 
     def test_details(self):
         n = Notice("立即写入")

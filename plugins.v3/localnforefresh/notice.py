@@ -23,10 +23,13 @@ class Notice:
         mode = cfg.get("notify_mode") or MODES[0]
         updated = bool(self.changes)
         failed = bool(self.errors or self.stopped)
-        if not cfg.get("notify") or not {
+        if self.action == "测试通知":
+            return result
+        preview = self.action == "仅预览" or (self.action == "定时复查" and not cfg.get("write"))
+        if not cfg.get("notify") or not (preview and cfg.get("preview_notice", True) or {
             MODES[0]: updated or failed, MODES[1]: updated,
             MODES[2]: failed, MODES[3]: True
-        }.get(mode, updated or failed):
+        }.get(mode, updated or failed)):
             return ""
         try:
             limit = max(1, min(30, int(cfg.get("notify_limit", 10))))

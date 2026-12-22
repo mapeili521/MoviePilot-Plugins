@@ -18,7 +18,7 @@ from app.sdk.plugin import _PluginBase
 from .backups import limits, location, maintain, records, ID
 from .notice import Notice, MODES
 from .emby import Emby, EmbyError
-from .core import EXT, atomic, digest, identify, placeholder, priority, scan_counts, update
+from .core import Rotation, EXT, atomic, digest, identify, placeholder, priority, scan_counts, update
 
 
 class TmdbError(ValueError):
@@ -31,7 +31,7 @@ class LocalNfoRefresh(_PluginBase):
     plugin_name = "本地 NFO 标题与简介更新"
     plugin_desc = "预览、修复或覆盖电影和分集标题与简介，定时复查缺失资料。"
     plugin_icon = "https://raw.githubusercontent.com/mapeili521/MoviePilot-Plugins/main/icons/LocalNfoRefresh.png"
-    plugin_version = "0.5.1"
+    plugin_version = "0.6.0"
     plugin_author = "mapeili521"
     author_url = "https://github.com/mapeili521"
     plugin_config_prefix = "localnforefresh_"
@@ -89,6 +89,14 @@ class LocalNfoRefresh(_PluginBase):
         logger.info(f"[本地NFO] 开始 {action}")
         try:
             cfg = dict(self.cfg)
+            if action == "测试通知":
+                rows.append("测试通知 · 收到此消息说明当前渠道可达。")
+                return
+            if action == "重置轮询进度":
+                for name in ("rotation_preview", "rotation_write"):
+                    self.save_data(name, {})
+                rows.append("已重置预览和写入的全库轮询进度")
+                return
             if action == "测试 TMDB 连接":
                 self.lookup("movie/550", cfg)
                 rows.append("TMDB 测试成功，已查询电影 550。分集匹配请使用仅预览。")
@@ -140,8 +148,12 @@ class LocalNfoRefresh(_PluginBase):
                 if body:
                     try:
                         self.post_message(title=self.plugin_name, text=body)
+                        logger.info("[本地NFO] 通知已提交给 MP，渠道送达请查看 MP 消息记录")
                     except Exception as exc:
                         logger.warning(f"[本地NFO] 通知提交失败 {type(exc).__name__}")
+                else:
+                    reason = "未开启运行摘要" if not cfg.get("notify") else "不符合通知时机 " + str(cfg.get("notify_mode") or MODES[0])
+                    logger.info(f"[本地NFO] 跳过通知：{reason}")
             finally:
                 self.lock.release()
 
@@ -178,9 +190,17 @@ class LocalNfoRefresh(_PluginBase):
         batch = uuid.uuid4().hex
         modes = {f: cfg.get(f, "修复占位") for f in ("title", "plot")}
         eligible, planned = scan_counts(pending, action, cfg.get("limit"))
-        logger.info(f"[本地NFO] 发现 {len(pending)} 个文件，本轮计划 {planned}，未到期 {len(pending)-eligible}，超出上限 {eligible-planned}")
+        rotation = None
+        work = [entry[-1] for entry in pending[:planned]]
+        if cfg.get("rotate") and str(cfg.get("limit") or "").strip():
+            slot = "rotation_preview" if preview else "rotation_write"
+            rotation = Rotation(pending, self.get_data(slot) or {}, int(cfg["limit"]), bool(scan_errors))
+            work = rotation.work
+            planned = len(work)
+        logger.info(f"[本地NFO] 发现 {len(pending)} 个文件，本轮计划 {planned}，全库轮询 {bool(rotation)}")
         changed = waiting = errors = total = matched = written = unchanged = 0
-        for _, _, _, _, key in pending:
+        for key in work:
+            before = errors
             previous = state.get(key, {})
             if generation != self.generation or total >= planned:
                 break
@@ -243,6 +263,7 @@ class LocalNfoRefresh(_PluginBase):
                 rows.append(f"{key}：{exc}")
                 errors += 1
                 if exc.stop:
+                    notice.stopped = True
                     break
             except (ValueError, TypeError, OSError, etree.XMLSyntaxError) as exc:
                 errors += 1
@@ -250,13 +271,21 @@ class LocalNfoRefresh(_PluginBase):
                 reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
                 notice.errors.append(f"{Path(key).name}：{stage}失败 {reason[:80]}")
                 rows.append(f"{key}：{stage}失败：{exc}")
-            if not preview or action == "定时复查":
+            if rotation:
+                rotation.mark(key, errors > before)
+                if total % 25 == 0:
+                    self.save_data(slot, rotation.records)
+            elif not preview or action == "定时复查":
                 state[key] = dict(due=now + delay, delay=delay)
-        if not preview or action == "定时复查":
+        if rotation:
+            self.save_data(slot, rotation.records)
+        elif not preview or action == "定时复查":
             self.save_data("queue", {k:v for k,v in state.items() if k in candidates or scan_errors})
         summary = (f"{mode} 检查 {total}/{planned}，TMDB 匹配 {matched}，差异 {changed}，"
                    f"写入成功 {written}，未更新 {unchanged}，待补 {waiting}，异常 {errors}，"
                    f"目录错误 {len(scan_errors)}，未处理 {planned-total}")
+        if rotation:
+            summary += "，" + ("可读目录范围，" if scan_errors else "") + rotation.report()
         logger.info(f"[本地NFO] {summary}")
         notice.summary = summary
         rows.append(summary)
@@ -433,6 +462,7 @@ class LocalNfoRefresh(_PluginBase):
             ("title","标题策略","VSelect",{"items":modes}), ("plot","简介策略","VSelect",{"items":modes}),
             ("protect","保护较长的已有简介","VSwitch",{}),
             ("recent","优先检查最近修改的媒体（天，0 关闭）","VSelect",{"items":[0,7,15,30]}),
+            ("rotate","全库轮询（填写每轮数量后生效，忽略复查间隔）","VSwitch",{}),
             ("cycle","完整条目复查间隔（1–365 天）","VTextField",{}),
             ("pattern","额外占位正则（完整匹配，多个用 | 分隔）","VTextField",{}),
             ("cron","北京时间 Cron","VTextField",{}), ("limit","每轮最多检查文件数（留空每轮全库，含未到期文件）","VTextField",{}),
@@ -455,16 +485,17 @@ class LocalNfoRefresh(_PluginBase):
             ("keep_batches","最多保留批次","VTextField",{"type":"number","min":1}),
             ("keep_mb","备份容量上限（MiB）","VTextField",{"type":"number","min":1}),
             ("notify","通过 MP 发送运行摘要","VSwitch",{}),
+            ("preview_notice","预览也发送摘要（需开启运行摘要，忽略通知时机）","VSwitch",{}),
             ("notify_mode","通知时机","VSelect",{"items":MODES}),
             ("notify_details","显示更新文件明细","VSwitch",{}),
             ("notify_limit","更新明细上限（1–30）","VTextField",{"type":"number","min":1,"max":30}),
             ("notify_compare","显示标题修改前后对比","VSwitch",{}),
             ("notify_emby","摘要显示 Emby 刷新结果","VSwitch",{}),
             ("notify_backup","摘要显示备份占用和清理结果","VSwitch",{}),
-            ("action","保存后执行一次","VSelect",{"items":["","仅预览","立即写入","测试 TMDB 连接","重试 Emby 刷新","撤销最近批次"]})]
+            ("action","保存后执行一次","VSelect",{"items":["","仅预览","立即写入","测试通知","重置轮询进度","测试 TMDB 连接","重试 Emby 刷新","撤销最近批次"]})]
         nodes = [{"component":comp,"props":dict(props, model=name, label=label)} for name,label,comp,props in fields]
         return [{"component":"VForm","content":nodes}], dict(backup_action="", backup=True, auto_clean=True, backup_dir="", keep_days=7, keep_batches=10, keep_mb=500,
                 emby_sync=False, test_emby=False, enabled=False, write=False, title=modes[0],
-                plot=modes[0], cron="30 4 * * *", limit="", recent=0, cycle=7, protect=False, pattern="", create=False, notify=False,
-                notify_mode=MODES[0], notify_details=True, notify_limit=10, notify_compare=True,
+                plot=modes[0], cron="30 4 * * *", limit="", rotate=False, recent=0, cycle=7, protect=False, pattern="", create=False, notify=False,
+                preview_notice=True, notify_mode=MODES[0], notify_details=True, notify_limit=10, notify_compare=True,
                 notify_emby=True, notify_backup=True)

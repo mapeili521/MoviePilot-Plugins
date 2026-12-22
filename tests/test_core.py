@@ -102,3 +102,31 @@ class ScanLimits(unittest.TestCase):
         for invalid in (0, -1, "abc", "1.5"):
             with self.assertRaises(ValueError):
                 scan_counts(pending, "定时复查", invalid)
+
+
+class RotationTests(unittest.TestCase):
+    def test_continue(self):
+        from core import Rotation
+        items = [(i,) for i in range(10000)]
+        saved = {}
+        for i in range(20):
+            r = Rotation(items, saved, 500)
+            self.assertEqual(r.work, list(range(i*500,(i+1)*500)))
+            for key in r.work:
+                r.mark(key, False)
+            saved = r.records
+        self.assertIn("100.0%",r.report())
+        self.assertEqual(Rotation(items,saved,500).work,list(range(500)))
+
+    def test_retry(self):
+        from core import Rotation
+        items = [('a',),('b',)]
+        r = Rotation(items, {}, 2)
+        r.mark('a', True)
+        r.mark('b', False)
+        r = Rotation(items+[('c',)],r.records,2)
+        self.assertEqual(r.work,['c','a'])
+        r.mark('a',True)
+        r.mark('c',False)
+        self.assertIn("重试失败 1",r.report())
+        self.assertEqual(Rotation(items,r.records,2,True).work,[])

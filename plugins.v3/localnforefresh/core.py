@@ -181,3 +181,31 @@ def scan_counts(pending, action, value):
     if action == "定时复查":
         eligible = sum(not entry[0] for entry in pending)
     return eligible, min(eligible, int(raw))
+
+
+class Rotation:
+    """Keep successful paths and a separate single retry pass."""
+    def __init__(self, pending, saved, limit, partial=False):
+        self.paths = [item[-1] for item in pending]
+        live = set(self.paths)
+        self.records = {k:v for k,v in saved.items() if partial or k in live}
+        fresh = [k for k in self.paths if k not in self.records]
+        retries = [k for k in self.paths if self.records.get(k) == "retry"]
+        if not fresh and not retries and not partial:
+            self.records.clear()
+            fresh = self.paths
+        self.limit = limit
+        self.work = (fresh + retries)[:limit]
+
+    def mark(self, key, failed):
+        self.records[key] = ("failed" if key in self.records else "retry") if failed else "ok"
+
+    def report(self):
+        from collections import Counter
+        counts = Counter(self.records.get(k) for k in self.paths)
+        total = len(self.paths)
+        done = total - counts[None]
+        left = total - done + counts["retry"]
+        rounds = (left + self.limit - 1) // self.limit
+        return (f"全库已查 {done}/{total}（{done/max(total,1):.1%}），剩余未查 {total-done}，"
+                f"待重试 {counts['retry']}，重试失败 {counts['failed']}，预计剩余 {rounds} 轮")
