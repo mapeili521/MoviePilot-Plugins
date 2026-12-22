@@ -15,6 +15,7 @@ from app.sdk import scheduler
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 
+from .emby import Emby, EmbyError
 from .core import EXT, atomic, digest, identify, placeholder, priority, update
 
 
@@ -22,7 +23,7 @@ class LocalNfoRefresh(_PluginBase):
     plugin_name = "本地 NFO 标题与简介更新"
     plugin_desc = "预览、修复或覆盖电影和分集标题与简介，定时复查缺失资料。"
     plugin_icon = "https://raw.githubusercontent.com/mapeili521/MoviePilot-Plugins/main/icons/LocalNfoRefresh.png"
-    plugin_version = "0.2.0"
+    plugin_version = "0.3.0"
     plugin_author = "mapeili521"
     author_url = "https://github.com/mapeili521"
     plugin_config_prefix = "localnforefresh_"
@@ -39,8 +40,10 @@ class LocalNfoRefresh(_PluginBase):
         self.stop_service()
         self.cfg = dict(config or {})
         action = self.cfg.pop("action", "")
+        if self.cfg.pop("test_emby", False):
+            action = "测试 Emby 连接"
         if action:
-            self.update_config(dict(self.cfg, action=""))
+            self.update_config(dict(self.cfg, action="", test_emby=False))
             scheduler.add_plugin_once_job(type(self).__name__, "manual", self.run, "NFO 手动任务",
                                           delay_seconds=2, func_kwargs={"action": action})
 
@@ -71,11 +74,17 @@ class LocalNfoRefresh(_PluginBase):
         rows = []
         try:
             cfg = dict(self.cfg)
+            if action == "测试 Emby 连接":
+                names = Emby(cfg).libraries()
+                rows.append(f"Emby 连接成功，{len(names)} 个媒体库：" + "、".join(names))
+                return
             roots = [Path(s.strip()) for s in cfg.get("roots", "").splitlines() if s.strip()]
             if not roots or any(not r.is_absolute() or not r.is_dir() for r in roots):
                 raise ValueError("请填写 MP 容器内存在的绝对目录，每行一个")
             roots = [r.resolve() for r in roots]
-            if action == "撤销最近批次":
+            if action == "重试 Emby 刷新":
+                self.refresh_batch(cfg, roots, rows, self.generation)
+            elif action == "撤销最近批次":
                 self.rollback(roots, rows)
             else:
                 self.scan(cfg, roots, action, rows)
@@ -93,6 +102,7 @@ class LocalNfoRefresh(_PluginBase):
     def scan(self, cfg, roots, action, rows):
         generation = self.generation
         preview = action == "仅预览" or (action == "定时复查" and not cfg.get("write"))
+        queue = self.get_data("emby_queue") or {}
         state = self.get_data("queue") or {}
         mappings = json.loads(cfg.get("mapping") or "{}")
         limit = max(1, min(1000, int(cfg.get("limit") or 100)))
@@ -133,18 +143,11 @@ class LocalNfoRefresh(_PluginBase):
                     if not preview and generation == self.generation:
                         data = etree.tostring(root.getroottree(), encoding="UTF-8", xml_declaration=True)
                         self.backed_write(path, old, data, batch)
-                        item_id = str(mappings.get(key, {}).get("emby_id", ""))
-                        if cfg.get("emby_url") and cfg.get("emby_key") and item_id.isdecimal():
-                            try:
-                                response = requests.post(
-                                    cfg["emby_url"].rstrip("/") + "/Items/" + item_id + "/Refresh",
-                                    headers={"X-Emby-Token": cfg["emby_key"]},
-                                    params={"Recursive":"false", "MetadataRefreshMode":"Default",
-                                            "ReplaceAllMetadata":"false", "ReplaceAllImages":"false"},
-                                    timeout=(5, 15), allow_redirects=False)
-                                rows.append(f"Emby 条目 {item_id} 刷新请求 HTTP {response.status_code}")
-                            except requests.RequestException:
-                                rows.append("Emby 刷新请求失败，NFO 已写入")
+                        manual_id = str(mappings.get(key, {}).get("emby_id") or "")
+                        legacy = manual_id and cfg.get("emby_url") and cfg.get("emby_key")
+                        if cfg.get("emby_sync") or legacy:
+                            queue[key] = dict(nfo=str(path), after=digest(data), item=manual_id)
+                            self.save_data("emby_queue", queue)
                     rows.append(key + " " + json.dumps(changes, ensure_ascii=False))
                     changed += 1
                 if unknown:
@@ -170,6 +173,48 @@ class LocalNfoRefresh(_PluginBase):
         if not preview or action == "定时复查":
             self.save_data("queue", {k:v for k,v in state.items() if k in candidates})
         rows.append(f"{'预览' if preview else '执行'}：检查 {total}，差异 {changed}，待补 {waiting}，异常 {errors}")
+
+        if not preview and queue and generation == self.generation:
+            self.refresh_batch(cfg, roots, rows, generation)
+
+    def refresh_batch(self, cfg, roots, rows, generation):
+        queue = self.get_data("emby_queue") or {}
+        if not queue:
+            rows.append("没有待刷新的 Emby 条目")
+            return
+        client = Emby(cfg)
+        mappings = json.loads(cfg.get("mapping") or "{}")
+        submitted = set()
+        processed = 0
+        for key, task in list(queue.items()):
+            if generation != self.generation or processed >= 100:
+                break
+            if not cfg.get("emby_sync") and not (task["item"] and cfg.get("emby_url") and cfg.get("emby_key")):
+                continue
+            path = Path(task["nfo"])
+            try:
+                if not any(path.resolve().is_relative_to(root) for root in roots):
+                    continue
+                processed += 1
+                if path.is_symlink() or not path.is_file() or digest(path.read_bytes()) != task["after"]:
+                    rows.append("已取消过期刷新：" + key)
+                else:
+                    item = str(mappings.get(key, {}).get("emby_id") or "") or client.resolve(key)
+                    if generation != self.generation:
+                        break
+                    if item not in submitted:
+                        client.refresh(item)
+                        submitted.add(item)
+                    rows.append(f"Emby 已接受刷新请求 {item}：{key}")
+                del queue[key]
+            except (EmbyError, OSError) as exc:
+                rows.append(f"Emby 下批重试 {key}：{exc}")
+                queue[key] = queue.pop(key)
+                if str(exc) in ("Emby HTTP 401", "Emby HTTP 403", "Emby HTTP 429", "Emby 网络连接失败"):
+                    break
+            finally:
+                self.save_data("emby_queue", queue)
+        rows.append(f"Emby 已提交 {len(submitted)} 项，队列剩余 {len(queue)} 项")
 
     def lookup(self, endpoint, cfg, pattern=None):
         token = cfg.get("token") or getattr(settings, "TMDB_API_KEY", "")
@@ -249,10 +294,14 @@ class LocalNfoRefresh(_PluginBase):
             ("token","TMDB 凭据（可留空以读取宿主 API Key）","VTextField",{"type":"password"}),
             ("fallback","可选回退语言，如 en-US","VTextField",{}),
             ("mapping","手动映射 JSON，以媒体文件完整路径为键，值含 id、可选 season 和 episode","VTextarea",{}),
+            ("emby_sync","自动刷新 Emby（仅写入有变化的条目后）","VSwitch",{}),
+            ("emby_name","MP 中的 Emby 服务器名称（只有一台可留空）","VTextField",{}),
+            ("emby_paths","路径映射，每行 /MP目录 => /Emby目录，路径相同可留空","VTextarea",{}),
+            ("test_emby","保存后测试 Emby 连接（结果见详情，优先执行）","VSwitch",{}),
             ("emby_url","可选 Emby API 地址（含 /emby）","VTextField",{}),
-            ("emby_key","可选 Emby API Key，配合映射中的 emby_id","VTextField",{"type":"password"}),
+            ("emby_key","可选 Emby API Key，地址和密钥均留空时读取 MP","VTextField",{"type":"password"}),
             ("notify","通过 MP 发送运行摘要","VSwitch",{}),
-            ("action","保存后执行一次","VSelect",{"items":["","仅预览","立即写入","撤销最近批次"]})]
+            ("action","保存后执行一次","VSelect",{"items":["","仅预览","立即写入","重试 Emby 刷新","撤销最近批次"]})]
         nodes = [{"component":comp,"props":dict(props, model=name, label=label)} for name,label,comp,props in fields]
-        return [{"component":"VForm","content":nodes}], dict(enabled=False, write=False, title=modes[0],
+        return [{"component":"VForm","content":nodes}], dict(emby_sync=False, test_emby=False, enabled=False, write=False, title=modes[0],
                 plot=modes[0], cron="30 4 * * *", limit=100, recent=0, cycle=7, protect=False, pattern="", create=False, notify=False)

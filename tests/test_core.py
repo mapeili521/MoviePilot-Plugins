@@ -59,3 +59,31 @@ class EpisodeRefresh(unittest.TestCase):
             state = {recent: {"due":now+86400, "delay":604800}}
             self.assertFalse(priority(recent, state, now, 7, 86400)[0])
             self.assertTrue(priority(recent, state, now, 7, 604800)[0])
+
+
+class EmbyTests(unittest.TestCase):
+    def test_mapping(self):
+        from emby import mapped_path, EmbyError
+        rules = "/media => /video\n/media/tv => /shows"
+        self.assertEqual(mapped_path("/media/tv/A.strm", rules), "/shows/A.strm")
+        self.assertEqual(mapped_path("/media2/A.strm", rules), "/media2/A.strm")
+        with self.assertRaises(EmbyError):
+            mapped_path("/media/A", "/media => /a\n/media => /b")
+
+    def test_refresh(self):
+        from emby import Emby, EmbyError
+        from types import SimpleNamespace
+        calls = []
+        payload = {"Items":[{"Path":"/tv/A.mkv","Id":"42"}]}
+        def request(method, url, **kwargs):
+            calls.append((method, url, kwargs))
+            return SimpleNamespace(status_code=200, json=lambda: payload)
+        client = Emby({"emby_url":"http://server:8096","emby_key":"sample"}, request)
+        client.refresh(client.resolve("/tv/A.mkv"))
+        self.assertEqual(calls[-1][1], "http://server:8096/emby/Items/42/Refresh")
+        self.assertEqual(calls[-1][2]["params"]["Recursive"], "false")
+        with self.assertRaises(EmbyError):
+            client.resolve("/other/A.mkv")
+        payload["TotalRecordCount"] = 2
+        with self.assertRaises(EmbyError):
+            client.resolve("/tv/A.mkv")
