@@ -88,9 +88,16 @@ class Emby:
         target = mapped_path(path, self.rules)
         data = self.call("GET", "/Items", Path=target, Fields="Path",
                          Recursive="true", IncludeItemTypes="Movie,Episode", Limit=2)
-        items = data.get("Items", [])
-        if len(items) != 1 or data.get("TotalRecordCount", 1) != 1 or items[0].get("Path") != target:
-            raise EmbyError("未找到唯一完整路径匹配，请核对路径映射或入库状态")
+        if not isinstance(data, dict) or not isinstance(data.get("Items"), list):
+            raise EmbyError("Emby 条目响应格式异常")
+        items = data["Items"]
+        count = data.get("TotalRecordCount", len(items))
+        if not items:
+            raise EmbyError("匹配 0 项，请检查路径映射、入库状态及可见权限")
+        if len(items) != 1 or count != 1:
+            raise EmbyError(f"返回 {len(items)} 项，总数 {count}，请检查重复入库或路径过滤")
+        if items[0].get("Path") != target:
+            raise EmbyError("返回 1 项但完整路径不一致或缺少 Path，请核对映射")
         item_id = str(items[0].get("Id", ""))
         if not item_id.isdecimal():
             raise EmbyError("条目 ID 无效")

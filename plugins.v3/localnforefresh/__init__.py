@@ -17,8 +17,8 @@ from app.sdk.plugin import _PluginBase
 
 from .backups import limits, location, maintain, records, ID
 from .notice import Notice, MODES
-from .emby import Emby, EmbyError
-from .core import Rotation, EXT, atomic, digest, identify, placeholder, priority, scan_counts, update
+from .emby import Emby, EmbyError, mapped_path
+from .core import MediaFilter, Rotation, EXT, atomic, digest, identify, placeholder, priority, scan_counts, update
 
 
 class TmdbError(ValueError):
@@ -31,7 +31,7 @@ class LocalNfoRefresh(_PluginBase):
     plugin_name = "本地 NFO 标题与简介更新"
     plugin_desc = "预览、修复或覆盖电影和分集标题与简介，定时复查缺失资料。"
     plugin_icon = "https://raw.githubusercontent.com/mapeili521/MoviePilot-Plugins/main/icons/LocalNfoRefresh.png"
-    plugin_version = "0.6.0"
+    plugin_version = "0.6.1"
     plugin_author = "mapeili521"
     author_url = "https://github.com/mapeili521"
     plugin_config_prefix = "localnforefresh_"
@@ -89,6 +89,18 @@ class LocalNfoRefresh(_PluginBase):
         logger.info(f"[本地NFO] 开始 {action}")
         try:
             cfg = dict(self.cfg)
+            if action == "测试路径映射":
+                source = (cfg.get("test_path") or "").strip()
+                if not Path(source).is_absolute() or ".." in Path(source).parts:
+                    raise ValueError("请填写 MP 中的媒体文件绝对路径")
+                target = mapped_path(source, cfg.get("emby_paths") or "")
+                rows.extend(["MP 原路径 " + source, "Emby 查询路径 " + target])
+                logger.info(f"[本地NFO] 映射测试 {source} => {target}")
+                if MediaFilter(cfg).blocked(Path(source)):
+                    rows.append("命中排除规则，未查询 Emby")
+                else:
+                    rows.append("唯一匹配 Emby ID " + Emby(cfg).resolve(source))
+                return
             if action == "测试通知":
                 rows.append("测试通知 · 收到此消息说明当前渠道可达。")
                 return
@@ -157,10 +169,21 @@ class LocalNfoRefresh(_PluginBase):
             finally:
                 self.lock.release()
 
+    def clean_queue(self, filters):
+        queue = self.get_data("emby_queue") or {}
+        kept = {k:v for k,v in queue.items() if not filters.builtin(Path(k))}
+        removed = len(queue) - len(kept)
+        if removed:
+            self.save_data("emby_queue", kept)
+            logger.info(f"[本地NFO] 已移除系统缓存刷新记录 {removed} 条")
+        return kept, removed
+
     def scan(self, cfg, roots, action, rows, notice):
         generation = self.generation
         preview = action == "仅预览" or (action == "定时复查" and not cfg.get("write"))
-        queue = self.get_data("emby_queue") or {}
+        filters = MediaFilter(cfg)
+        queue, removed = self.clean_queue(filters)
+        skipped_dirs = skipped_files = 0
         state = self.get_data("queue") or {}
         mappings = json.loads(cfg.get("mapping") or "{}")
         now = time.time()
@@ -174,10 +197,19 @@ class LocalNfoRefresh(_PluginBase):
 
         for root in roots:
             logger.info(f"[本地NFO] {mode} 扫描目录 {root}")
-            for directory, _, files in os.walk(root, onerror=walk_error):
+            if filters.directory(root):
+                skipped_dirs += 1
+                continue
+            for directory, dirs, files in os.walk(root, onerror=walk_error):
+                size = len(dirs)
+                dirs[:] = [n for n in dirs if not filters.directory(Path(directory) / n)]
+                skipped_dirs += size - len(dirs)
                 for name in files:
                     path = Path(directory) / name
                     if path.suffix.lower() in EXT and not path.is_symlink():
+                        if filters.enabled and name.startswith("._"):
+                            skipped_files += 1
+                            continue
                         candidates[str(path)] = root
         days = int(cfg.get("recent") or 0)
         cycle = int(cfg.get("cycle") or 7) * 86400
@@ -284,6 +316,7 @@ class LocalNfoRefresh(_PluginBase):
         summary = (f"{mode} 检查 {total}/{planned}，TMDB 匹配 {matched}，差异 {changed}，"
                    f"写入成功 {written}，未更新 {unchanged}，待补 {waiting}，异常 {errors}，"
                    f"目录错误 {len(scan_errors)}，未处理 {planned-total}")
+        summary += f"，跳过目录 {skipped_dirs}，过滤辅助文件 {skipped_files}，移除缓存重试 {removed}"
         if rotation:
             summary += "，" + ("可读目录范围，" if scan_errors else "") + rotation.report()
         logger.info(f"[本地NFO] {summary}")
@@ -294,7 +327,10 @@ class LocalNfoRefresh(_PluginBase):
             rows.append(summary + "；" + rows[-1])
 
     def refresh_batch(self, cfg, roots, rows, generation, notice):
-        queue = self.get_data("emby_queue") or {}
+        filters = MediaFilter(cfg)
+        queue, removed = self.clean_queue(filters)
+        if removed:
+            rows.append(f"已移除系统缓存刷新记录 {removed} 条")
         if not queue:
             rows.append("没有待刷新的 Emby 条目")
             return
@@ -305,6 +341,8 @@ class LocalNfoRefresh(_PluginBase):
         for key, task in list(queue.items()):
             if generation != self.generation or processed >= 100:
                 break
+            if filters.blocked(Path(key)):
+                continue
             if not cfg.get("emby_sync") and not (task["item"] and cfg.get("emby_url") and cfg.get("emby_key")):
                 continue
             path = Path(task["nfo"])
@@ -325,7 +363,8 @@ class LocalNfoRefresh(_PluginBase):
                     rows.append(f"Emby 已接受刷新请求 {item}：{key}")
                 del queue[key]
             except (EmbyError, OSError) as exc:
-                logger.warning(f"[本地NFO] Emby 下批重试 {key}：{exc}")
+                target = mapped_path(key, cfg.get("emby_paths") or "")
+                logger.warning(f"[本地NFO] Emby 下批重试 {key} => {target}：{exc}")
                 rows.append(f"Emby 下批重试 {key}：{exc}")
                 notice.errors.append(f"{Path(key).name}：Emby 重试 {exc if isinstance(exc, EmbyError) else '文件访问失败'}")
                 queue[key] = queue.pop(key)
@@ -459,6 +498,9 @@ class LocalNfoRefresh(_PluginBase):
         fields = [
             ("enabled",f"启用定时任务 · 插件 v{self.plugin_version}","VSwitch",{}), ("write","允许定时写入","VSwitch",{}),
             ("roots","媒体根目录（容器内绝对路径，每行一个）","VTextarea",{}),
+            ("filter_system","过滤 NAS 系统目录及 macOS 辅助文件","VSwitch",{}),
+            ("filter_extra","过滤 sample、extras、trailers 目录","VSwitch",{}),
+            ("exclude_dirs","额外排除目录（目录名或绝对路径，每行一个）","VTextarea",{}),
             ("title","标题策略","VSelect",{"items":modes}), ("plot","简介策略","VSelect",{"items":modes}),
             ("protect","保护较长的已有简介","VSwitch",{}),
             ("recent","优先检查最近修改的媒体（天，0 关闭）","VSelect",{"items":[0,7,15,30]}),
@@ -473,6 +515,7 @@ class LocalNfoRefresh(_PluginBase):
             ("emby_sync","自动刷新 Emby（仅写入有变化的条目后）","VSwitch",{}),
             ("emby_name","MP 中的 Emby 服务器名称（只有一台可留空）","VTextField",{}),
             ("emby_paths","路径映射，每行 /MP目录 => /Emby目录，路径相同可留空","VTextarea",{}),
+            ("test_path","测试映射用的 MP 媒体文件完整路径","VTextField",{}),
             ("test_emby","保存后测试 Emby 连接（结果见详情，优先执行）","VSwitch",{}),
             ("emby_url","可选 Emby API 地址（含 /emby）","VTextField",{}),
             ("emby_key","可选 Emby API Key，地址和密钥均留空时读取 MP","VTextField",{"type":"password"}),
@@ -492,9 +535,9 @@ class LocalNfoRefresh(_PluginBase):
             ("notify_compare","显示标题修改前后对比","VSwitch",{}),
             ("notify_emby","摘要显示 Emby 刷新结果","VSwitch",{}),
             ("notify_backup","摘要显示备份占用和清理结果","VSwitch",{}),
-            ("action","保存后执行一次","VSelect",{"items":["","仅预览","立即写入","测试通知","重置轮询进度","测试 TMDB 连接","重试 Emby 刷新","撤销最近批次"]})]
+            ("action","保存后执行一次","VSelect",{"items":["","仅预览","立即写入","测试通知","测试路径映射","重置轮询进度","测试 TMDB 连接","重试 Emby 刷新","撤销最近批次"]})]
         nodes = [{"component":comp,"props":dict(props, model=name, label=label)} for name,label,comp,props in fields]
-        return [{"component":"VForm","content":nodes}], dict(backup_action="", backup=True, auto_clean=True, backup_dir="", keep_days=7, keep_batches=10, keep_mb=500,
+        return [{"component":"VForm","content":nodes}], dict(filter_system=True, filter_extra=True, exclude_dirs="", test_path="", backup_action="", backup=True, auto_clean=True, backup_dir="", keep_days=7, keep_batches=10, keep_mb=500,
                 emby_sync=False, test_emby=False, enabled=False, write=False, title=modes[0],
                 plot=modes[0], cron="30 4 * * *", limit="", rotate=False, recent=0, cycle=7, protect=False, pattern="", create=False, notify=False,
                 preview_notice=True, notify_mode=MODES[0], notify_details=True, notify_limit=10, notify_compare=True,

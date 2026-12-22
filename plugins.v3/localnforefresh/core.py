@@ -209,3 +209,39 @@ class Rotation:
         rounds = (left + self.limit - 1) // self.limit
         return (f"全库已查 {done}/{total}（{done/max(total,1):.1%}），剩余未查 {total-done}，"
                 f"待重试 {counts['retry']}，重试失败 {counts['failed']}，预计剩余 {rounds} 轮")
+
+
+class MediaFilter:
+    system = {".@__thumb", "@recycle", "@recently-snapshot", "@eadir",
+              "#recycle", ".appledouble", "lost+found"}
+
+    def __init__(self, cfg):
+        self.enabled = cfg.get("filter_system", True)
+        self.names = set()
+        self.paths = set()
+        if cfg.get("filter_extra", True):
+            self.names.update(("sample", "extras", "trailers"))
+        for raw in (cfg.get("exclude_dirs") or "").splitlines():
+            name = raw.strip()
+            if not name:
+                continue
+            p = Path(name)
+            if ".." in p.parts or str(p) in (".", "/"):
+                raise ValueError("排除目录请填目录名或绝对路径")
+            if p.is_absolute():
+                self.paths.add(p)
+            elif len(p.parts) == 1:
+                self.names.add(p.name.casefold())
+            else:
+                raise ValueError("多级排除目录请填绝对路径")
+
+    def builtin(self, p):
+        return self.enabled and any(s.casefold() in self.system or
+            s.casefold().startswith((".trash", "._")) for s in p.parts)
+
+    def directory(self, p):
+        return (self.builtin(p) or any(s.casefold() in self.names for s in p.parts)
+                or any(p.is_relative_to(base) for base in self.paths))
+
+    def blocked(self, p):
+        return self.directory(p.parent) or (self.enabled and p.name.startswith("._"))
