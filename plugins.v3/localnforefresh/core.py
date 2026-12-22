@@ -168,3 +168,16 @@ def identify(media, folder, create, mappings):
 
 
 EXT = {".strm", ".mkv", ".mp4", ".avi", ".mov", ".ts", ".m2ts", ".iso", ".wmv", ".m4v"}
+
+
+def scan_counts(pending, action, value):
+    """priority sorts due files first, so the plan always consumes a prefix."""
+    raw = "" if value is None else str(value).strip()
+    if not raw:
+        return len(pending), len(pending)
+    if not raw.isdecimal() or int(raw) < 1:
+        raise ValueError("每轮最多检查文件数请填写正整数或留空")
+    eligible = len(pending)
+    if action == "定时复查":
+        eligible = sum(not entry[0] for entry in pending)
+    return eligible, min(eligible, int(raw))

@@ -18,7 +18,7 @@ from app.sdk.plugin import _PluginBase
 from .backups import limits, location, maintain, records, ID
 from .notice import Notice, MODES
 from .emby import Emby, EmbyError
-from .core import EXT, atomic, digest, identify, placeholder, priority, update
+from .core import EXT, atomic, digest, identify, placeholder, priority, scan_counts, update
 
 
 class TmdbError(ValueError):
@@ -31,7 +31,7 @@ class LocalNfoRefresh(_PluginBase):
     plugin_name = "本地 NFO 标题与简介更新"
     plugin_desc = "预览、修复或覆盖电影和分集标题与简介，定时复查缺失资料。"
     plugin_icon = "https://raw.githubusercontent.com/mapeili521/MoviePilot-Plugins/main/icons/LocalNfoRefresh.png"
-    plugin_version = "0.5.0"
+    plugin_version = "0.5.1"
     plugin_author = "mapeili521"
     author_url = "https://github.com/mapeili521"
     plugin_config_prefix = "localnforefresh_"
@@ -151,7 +151,6 @@ class LocalNfoRefresh(_PluginBase):
         queue = self.get_data("emby_queue") or {}
         state = self.get_data("queue") or {}
         mappings = json.loads(cfg.get("mapping") or "{}")
-        limit = max(1, min(1000, int(cfg.get("limit") or 100)))
         now = time.time()
         candidates = {}
         mode = "仅预览" if preview else "正式写入"
@@ -178,16 +177,13 @@ class LocalNfoRefresh(_PluginBase):
         cache = {}
         batch = uuid.uuid4().hex
         modes = {f: cfg.get(f, "修复占位") for f in ("title", "plot")}
-        eligible = sum(action != "定时复查" or not entry[0] for entry in pending)
-        planned = min(eligible, limit)
+        eligible, planned = scan_counts(pending, action, cfg.get("limit"))
         logger.info(f"[本地NFO] 发现 {len(pending)} 个文件，本轮计划 {planned}，未到期 {len(pending)-eligible}，超出上限 {eligible-planned}")
         changed = waiting = errors = total = matched = written = unchanged = 0
-        for future, _, _, _, key in pending:
+        for _, _, _, _, key in pending:
             previous = state.get(key, {})
-            if generation != self.generation or total >= limit:
+            if generation != self.generation or total >= planned:
                 break
-            if action == "定时复查" and future:
-                continue
             total += 1
             delay = 86400
             label = f"[本地NFO] [{total}/{planned}] {key}"
@@ -439,7 +435,7 @@ class LocalNfoRefresh(_PluginBase):
             ("recent","优先检查最近修改的媒体（天，0 关闭）","VSelect",{"items":[0,7,15,30]}),
             ("cycle","完整条目复查间隔（1–365 天）","VTextField",{}),
             ("pattern","额外占位正则（完整匹配，多个用 | 分隔）","VTextField",{}),
-            ("cron","北京时间 Cron","VTextField",{}), ("limit","每轮最多检查文件数","VTextField",{}),
+            ("cron","北京时间 Cron","VTextField",{}), ("limit","每轮最多检查文件数（留空每轮全库，含未到期文件）","VTextField",{}),
             ("create","允许为可靠匹配创建 NFO","VSwitch",{}),
             ("token","TMDB 凭据（可留空以读取宿主 API Key）","VTextField",{"type":"password"}),
             ("fallback","可选回退语言，如 en-US","VTextField",{}),
@@ -469,6 +465,6 @@ class LocalNfoRefresh(_PluginBase):
         nodes = [{"component":comp,"props":dict(props, model=name, label=label)} for name,label,comp,props in fields]
         return [{"component":"VForm","content":nodes}], dict(backup_action="", backup=True, auto_clean=True, backup_dir="", keep_days=7, keep_batches=10, keep_mb=500,
                 emby_sync=False, test_emby=False, enabled=False, write=False, title=modes[0],
-                plot=modes[0], cron="30 4 * * *", limit=100, recent=0, cycle=7, protect=False, pattern="", create=False, notify=False,
+                plot=modes[0], cron="30 4 * * *", limit="", recent=0, cycle=7, protect=False, pattern="", create=False, notify=False,
                 notify_mode=MODES[0], notify_details=True, notify_limit=10, notify_compare=True,
                 notify_emby=True, notify_backup=True)

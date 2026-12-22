@@ -87,3 +87,18 @@ class EmbyTests(unittest.TestCase):
         payload["TotalRecordCount"] = 2
         with self.assertRaises(EmbyError):
             client.resolve("/tv/A.mkv")
+
+
+class ScanLimits(unittest.TestCase):
+    def test_full_library_and_explicit_limits(self):
+        from core import scan_counts
+        pending = [(False,)] * 1200 + [(True,)] * 300
+        for action in ("定时复查", "立即写入", "仅预览"):
+            for value in (None, "", "  "):
+                self.assertEqual(scan_counts(pending, action, value), (1500, 1500))
+        self.assertEqual(scan_counts(pending, "定时复查", 100), (1200, 100))
+        self.assertEqual(scan_counts(pending, "立即写入", "1350"), (1500, 1350))
+        self.assertEqual(scan_counts([], "定时复查", ""), (0, 0))
+        for invalid in (0, -1, "abc", "1.5"):
+            with self.assertRaises(ValueError):
+                scan_counts(pending, "定时复查", invalid)
