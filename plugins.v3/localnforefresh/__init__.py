@@ -16,6 +16,7 @@ from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 
 from .backups import limits, location, maintain, records, ID
+from .notice import Notice, MODES
 from .emby import Emby, EmbyError
 from .core import EXT, atomic, digest, identify, placeholder, priority, update
 
@@ -30,7 +31,7 @@ class LocalNfoRefresh(_PluginBase):
     plugin_name = "本地 NFO 标题与简介更新"
     plugin_desc = "预览、修复或覆盖电影和分集标题与简介，定时复查缺失资料。"
     plugin_icon = "https://raw.githubusercontent.com/mapeili521/MoviePilot-Plugins/main/icons/LocalNfoRefresh.png"
-    plugin_version = "0.4.3"
+    plugin_version = "0.5.0"
     plugin_author = "mapeili521"
     author_url = "https://github.com/mapeili521"
     plugin_config_prefix = "localnforefresh_"
@@ -83,6 +84,7 @@ class LocalNfoRefresh(_PluginBase):
             logger.warning(f"[本地NFO] {action} 已跳过，上一任务仍在运行")
             return
         rows = []
+        notice = Notice(action)
         started = time.monotonic()
         logger.info(f"[本地NFO] 开始 {action}")
         try:
@@ -97,26 +99,36 @@ class LocalNfoRefresh(_PluginBase):
                 return
             if action in ("立即清理备份", "统计备份空间"):
                 rows.append(self.backup_report(cfg, action == "立即清理备份"))
+                notice.backup = rows[-1].split(" · ")[-1]
                 return
             roots = [Path(s.strip()) for s in cfg.get("roots", "").splitlines() if s.strip()]
             if not roots or any(not r.is_absolute() or not r.is_dir() for r in roots):
                 raise ValueError("请填写 MP 容器内存在的绝对目录，每行一个")
             roots = [r.resolve() for r in roots]
             if action == "重试 Emby 刷新":
-                self.refresh_batch(cfg, roots, rows, self.generation)
+                self.refresh_batch(cfg, roots, rows, self.generation, notice)
             elif action == "撤销最近批次":
                 self.rollback(roots, rows)
+                skipped = [line for line in rows if line.startswith(("路径已变化", "跳过已变化"))]
+                if skipped:
+                    notice.errors.append(f"撤销时跳过 {len(skipped)} 项，请查看详情")
+                rows.append(f"已撤销 {sum(line.startswith('已撤销') for line in rows)} 项")
             else:
                 writing = action == "立即写入" or (action == "定时复查" and cfg.get("write"))
                 if writing and cfg.get("auto_clean", True):
                     limits(cfg)
-                self.scan(cfg, roots, action, rows)
-                if writing and cfg.get("auto_clean", True) and cfg == self.cfg:
-                    rows.insert(max(0, len(rows)-1), self.backup_report(cfg, True))
+                self.scan(cfg, roots, action, rows, notice)
+                if writing and cfg == self.cfg and (cfg.get("auto_clean", True) or
+                        (cfg.get("notify") and cfg.get("notify_backup", True))):
+                    report = self.backup_report(cfg, cfg.get("auto_clean", True))
+                    notice.backup = report.split(" · ")[-1]
+                    rows.insert(max(0, len(rows)-1), report)
         except Exception as exc:
             reason = str(exc) if isinstance(exc, (EmbyError, OSError, ValueError, re.error)) else type(exc).__name__
             if isinstance(exc, requests.RequestException):
                 reason = "网络请求失败"
+            notice.stopped = True
+            notice.errors.append(reason if isinstance(exc, (TmdbError, EmbyError)) else type(exc).__name__ + "，请查看插件详情")
             rows.append("任务中止：" + reason)
             logger.error(f"[本地NFO] {rows[-1]}")
         finally:
@@ -124,12 +136,16 @@ class LocalNfoRefresh(_PluginBase):
                 self.save_data("report", rows[-300:] or ["本次没有到期条目"])
                 summary = rows[-1] if rows else "无到期条目"
                 logger.info(f"[本地NFO] {action} 结束，耗时 {time.monotonic()-started:.1f} 秒，{summary}")
-                if self.cfg.get("notify") and rows:
-                    self.post_message(title=self.plugin_name, text=rows[-1])
+                body = notice.render(cfg, time.monotonic()-started, summary)
+                if body:
+                    try:
+                        self.post_message(title=self.plugin_name, text=body)
+                    except Exception as exc:
+                        logger.warning(f"[本地NFO] 通知提交失败 {type(exc).__name__}")
             finally:
                 self.lock.release()
 
-    def scan(self, cfg, roots, action, rows):
+    def scan(self, cfg, roots, action, rows, notice):
         generation = self.generation
         preview = action == "仅预览" or (action == "定时复查" and not cfg.get("write"))
         queue = self.get_data("emby_queue") or {}
@@ -142,6 +158,7 @@ class LocalNfoRefresh(_PluginBase):
         scan_errors = []
         def walk_error(exc):
             scan_errors.append(exc.filename)
+            notice.errors.append(f"目录读取失败，错误码 {exc.errno}")
             logger.warning(f"[本地NFO] 无法扫描目录 {exc.filename}，错误码 {exc.errno}")
 
         for root in roots:
@@ -205,6 +222,7 @@ class LocalNfoRefresh(_PluginBase):
                         if path.read_bytes() != data:
                             raise ValueError("写入后文件内容不一致")
                         written += 1
+                        notice.changes.append((key, changes))
                         logger.info(f"{label} NFO 写入成功，回读一致，更新 {fields}，文件 {path.name}")
                         stage = "Emby 入队"
                         manual_id = str(mappings.get(key, {}).get("emby_id") or "")
@@ -225,6 +243,7 @@ class LocalNfoRefresh(_PluginBase):
                     delay = cycle
             except TmdbError as exc:
                 logger.warning(f"{label} {exc}")
+                notice.errors.append(f"{Path(key).name}：{exc}")
                 rows.append(f"{key}：{exc}")
                 errors += 1
                 if exc.stop:
@@ -232,6 +251,8 @@ class LocalNfoRefresh(_PluginBase):
             except (ValueError, TypeError, OSError, etree.XMLSyntaxError) as exc:
                 errors += 1
                 logger.warning(f"{label} {stage}失败：{exc}")
+                reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+                notice.errors.append(f"{Path(key).name}：{stage}失败 {reason[:80]}")
                 rows.append(f"{key}：{stage}失败：{exc}")
             if not preview or action == "定时复查":
                 state[key] = dict(due=now + delay, delay=delay)
@@ -241,12 +262,13 @@ class LocalNfoRefresh(_PluginBase):
                    f"写入成功 {written}，未更新 {unchanged}，待补 {waiting}，异常 {errors}，"
                    f"目录错误 {len(scan_errors)}，未处理 {planned-total}")
         logger.info(f"[本地NFO] {summary}")
+        notice.summary = summary
         rows.append(summary)
         if not preview and queue and generation == self.generation:
-            self.refresh_batch(cfg, roots, rows, generation)
+            self.refresh_batch(cfg, roots, rows, generation, notice)
             rows.append(summary + "；" + rows[-1])
 
-    def refresh_batch(self, cfg, roots, rows, generation):
+    def refresh_batch(self, cfg, roots, rows, generation, notice):
         queue = self.get_data("emby_queue") or {}
         if not queue:
             rows.append("没有待刷新的 Emby 条目")
@@ -280,12 +302,14 @@ class LocalNfoRefresh(_PluginBase):
             except (EmbyError, OSError) as exc:
                 logger.warning(f"[本地NFO] Emby 下批重试 {key}：{exc}")
                 rows.append(f"Emby 下批重试 {key}：{exc}")
+                notice.errors.append(f"{Path(key).name}：Emby 重试 {exc if isinstance(exc, EmbyError) else '文件访问失败'}")
                 queue[key] = queue.pop(key)
                 if str(exc) in ("Emby HTTP 401", "Emby HTTP 403", "Emby HTTP 429", "Emby 网络连接失败"):
                     break
             finally:
                 self.save_data("emby_queue", queue)
-        rows.append(f"Emby 已提交 {len(submitted)} 项，队列剩余 {len(queue)} 项")
+        notice.emby = f"Emby 已提交 {len(submitted)} 项，队列剩余 {len(queue)} 项"
+        rows.append(notice.emby)
 
     def lookup(self, endpoint, cfg, pattern=None):
         custom = (cfg.get("token") or "").strip()
@@ -435,8 +459,16 @@ class LocalNfoRefresh(_PluginBase):
             ("keep_batches","最多保留批次","VTextField",{"type":"number","min":1}),
             ("keep_mb","备份容量上限（MiB）","VTextField",{"type":"number","min":1}),
             ("notify","通过 MP 发送运行摘要","VSwitch",{}),
+            ("notify_mode","通知时机","VSelect",{"items":MODES}),
+            ("notify_details","显示更新文件明细","VSwitch",{}),
+            ("notify_limit","更新明细上限（1–30）","VTextField",{"type":"number","min":1,"max":30}),
+            ("notify_compare","显示标题修改前后对比","VSwitch",{}),
+            ("notify_emby","摘要显示 Emby 刷新结果","VSwitch",{}),
+            ("notify_backup","摘要显示备份占用和清理结果","VSwitch",{}),
             ("action","保存后执行一次","VSelect",{"items":["","仅预览","立即写入","测试 TMDB 连接","重试 Emby 刷新","撤销最近批次"]})]
         nodes = [{"component":comp,"props":dict(props, model=name, label=label)} for name,label,comp,props in fields]
         return [{"component":"VForm","content":nodes}], dict(backup_action="", backup=True, auto_clean=True, backup_dir="", keep_days=7, keep_batches=10, keep_mb=500,
                 emby_sync=False, test_emby=False, enabled=False, write=False, title=modes[0],
-                plot=modes[0], cron="30 4 * * *", limit=100, recent=0, cycle=7, protect=False, pattern="", create=False, notify=False)
+                plot=modes[0], cron="30 4 * * *", limit=100, recent=0, cycle=7, protect=False, pattern="", create=False, notify=False,
+                notify_mode=MODES[0], notify_details=True, notify_limit=10, notify_compare=True,
+                notify_emby=True, notify_backup=True)
