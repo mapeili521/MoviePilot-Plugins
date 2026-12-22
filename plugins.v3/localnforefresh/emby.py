@@ -7,7 +7,7 @@ class EmbyError(Exception):
     pass
 
 
-def mapped_path(path, rules):
+def mapped_path(path, rules, *, unmatched_original=True):
     matches = {}
     for line in rules.splitlines():
         if not line.strip():
@@ -23,7 +23,30 @@ def mapped_path(path, rules):
     for src in sorted(matches, key=lambda p: len(p.parts), reverse=True):
         if media.is_relative_to(src):
             return str(matches[src] / media.relative_to(src))
-    return str(media)
+    return str(media) if unmatched_original else None
+
+
+class NoMatch(EmbyError):
+    pass
+
+
+def infer_target(path, locations):
+    parts = PurePosixPath(path).parts
+    choices = set()
+    for loc in locations:
+        base = PurePosixPath(loc)
+        if not base.is_absolute() or ".." in base.parts or base == PurePosixPath("/"):
+            continue
+        for end in range(2, len(parts)):
+            length = min(end - 1, len(base.parts) - 1)
+            overlap = 0
+            while overlap < length and parts[end-1-overlap].casefold() == base.parts[-1-overlap].casefold():
+                overlap += 1
+            if overlap >= 2 or (overlap == 1 and parts[end-1] == base.name):
+                choices.add(str(base.joinpath(*parts[end:])))
+    if len(choices) != 1:
+        raise EmbyError(f"自动映射得到 {len(choices)} 个候选路径，请手动填写路径映射")
+    return choices.pop()
 
 
 def server_config(cfg):
@@ -60,6 +83,8 @@ class Emby:
             request = requests.request
         self.request = request
         self.url, self.key = server_config(cfg)
+        self.auto = cfg.get("auto_paths", True)
+        self.locations = None
         self.rules = cfg.get("emby_paths") or ""
         mapped_path("/", self.rules)
 
@@ -85,7 +110,25 @@ class Emby:
         return [item.get("Name", "") for item in data]
 
     def resolve(self, path):
-        target = mapped_path(path, self.rules)
+        self.target = mapped_path(path, self.rules)
+        try:
+            return self.lookup_path(self.target)
+        except NoMatch:
+            if not self.auto or mapped_path(path, self.rules, unmatched_original=False) is not None:
+                raise
+        if self.locations is None:
+            folders = self.call("GET", "/Library/VirtualFolders")
+            if not isinstance(folders, list):
+                raise EmbyError("无法读取 Emby 媒体库位置")
+            self.locations = [loc for folder in folders if isinstance(folder, dict)
+                              for loc in (folder.get("Locations") or []) if isinstance(loc, str)]
+        inferred = infer_target(path, self.locations)
+        if inferred == self.target:
+            raise NoMatch("原路径匹配 0 项，请检查入库状态或手动映射")
+        self.target = inferred
+        return self.lookup_path(inferred)
+
+    def lookup_path(self, target):
         data = self.call("GET", "/Items", Path=target, Fields="Path",
                          Recursive="true", IncludeItemTypes="Movie,Episode", Limit=2)
         if not isinstance(data, dict) or not isinstance(data.get("Items"), list):
@@ -93,7 +136,7 @@ class Emby:
         items = data["Items"]
         count = data.get("TotalRecordCount", len(items))
         if not items:
-            raise EmbyError("匹配 0 项，请检查路径映射、入库状态及可见权限")
+            raise NoMatch("匹配 0 项，请检查路径映射、入库状态及可见权限")
         if len(items) != 1 or count != 1:
             raise EmbyError(f"返回 {len(items)} 项，总数 {count}，请检查重复入库或路径过滤")
         if items[0].get("Path") != target:

@@ -18,7 +18,7 @@ from app.sdk.plugin import _PluginBase
 from .backups import limits, location, maintain, records, ID
 from .notice import Notice, MODES
 from .emby import Emby, EmbyError, mapped_path
-from .core import MediaFilter, Rotation, EXT, atomic, digest, identify, placeholder, priority, scan_counts, update
+from .core import media_roots, MediaFilter, Rotation, EXT, atomic, digest, identify, placeholder, priority, scan_counts, update
 
 
 class TmdbError(ValueError):
@@ -31,7 +31,7 @@ class LocalNfoRefresh(_PluginBase):
     plugin_name = "本地 NFO 标题与简介更新"
     plugin_desc = "预览、修复或覆盖电影和分集标题与简介，定时复查缺失资料。"
     plugin_icon = "https://raw.githubusercontent.com/mapeili521/MoviePilot-Plugins/main/icons/LocalNfoRefresh.png"
-    plugin_version = "0.6.1"
+    plugin_version = "0.7.0"
     plugin_author = "mapeili521"
     author_url = "https://github.com/mapeili521"
     plugin_config_prefix = "localnforefresh_"
@@ -99,7 +99,12 @@ class LocalNfoRefresh(_PluginBase):
                 if MediaFilter(cfg).blocked(Path(source)):
                     rows.append("命中排除规则，未查询 Emby")
                 else:
-                    rows.append("唯一匹配 Emby ID " + Emby(cfg).resolve(source))
+                    client = Emby(cfg)
+                    try:
+                        item_id = client.resolve(source)
+                    finally:
+                        rows.append("最终查询路径 " + client.target)
+                    rows.append("唯一匹配 Emby ID " + item_id)
                 return
             if action == "测试通知":
                 rows.append("测试通知 · 收到此消息说明当前渠道可达。")
@@ -121,10 +126,7 @@ class LocalNfoRefresh(_PluginBase):
                 rows.append(self.backup_report(cfg, action == "立即清理备份"))
                 notice.backup = rows[-1].split(" · ")[-1]
                 return
-            roots = [Path(s.strip()) for s in cfg.get("roots", "").splitlines() if s.strip()]
-            if not roots or any(not r.is_absolute() or not r.is_dir() for r in roots):
-                raise ValueError("请填写 MP 容器内存在的绝对目录，每行一个")
-            roots = [r.resolve() for r in roots]
+            roots = media_roots(cfg.get("roots"))
             if action == "重试 Emby 刷新":
                 self.refresh_batch(cfg, roots, rows, self.generation, notice)
             elif action == "撤销最近批次":
@@ -242,7 +244,7 @@ class LocalNfoRefresh(_PluginBase):
             logger.info(f"{label} 开始识别")
             stage = "本地识别"
             try:
-                path, old, root, endpoint = identify(Path(key), candidates[key], cfg.get("create"), mappings)
+                path, old, root, endpoint = identify(Path(key), candidates[key], cfg.get("create"), mappings, roots[candidates[key]])
                 stage = "TMDB 查询"
                 logger.info(f"{label} 查询 TMDB {endpoint}")
                 if endpoint not in cache:
@@ -363,7 +365,7 @@ class LocalNfoRefresh(_PluginBase):
                     rows.append(f"Emby 已接受刷新请求 {item}：{key}")
                 del queue[key]
             except (EmbyError, OSError) as exc:
-                target = mapped_path(key, cfg.get("emby_paths") or "")
+                target = getattr(client, "target", key)
                 logger.warning(f"[本地NFO] Emby 下批重试 {key} => {target}：{exc}")
                 rows.append(f"Emby 下批重试 {key}：{exc}")
                 notice.errors.append(f"{Path(key).name}：Emby 重试 {exc if isinstance(exc, EmbyError) else '文件访问失败'}")
@@ -497,7 +499,7 @@ class LocalNfoRefresh(_PluginBase):
         modes = ["修复占位", "只补空缺", "跟随覆盖", "仅中文覆盖", "优先中文", "保留"]
         fields = [
             ("enabled",f"启用定时任务 · 插件 v{self.plugin_version}","VSwitch",{}), ("write","允许定时写入","VSwitch",{}),
-            ("roots","媒体根目录（容器内绝对路径，每行一个）","VTextarea",{}),
+            ("roots","刮削路径（每行一个，可加 #电影 或 #电视剧）","VTextarea",{}),
             ("filter_system","过滤 NAS 系统目录及 macOS 辅助文件","VSwitch",{}),
             ("filter_extra","过滤 sample、extras、trailers 目录","VSwitch",{}),
             ("exclude_dirs","额外排除目录（目录名或绝对路径，每行一个）","VTextarea",{}),
@@ -513,6 +515,7 @@ class LocalNfoRefresh(_PluginBase):
             ("fallback","可选回退语言，如 en-US","VTextField",{}),
             ("mapping","手动映射 JSON，以媒体文件完整路径为键，值含 id、可选 season 和 episode","VTextarea",{}),
             ("emby_sync","自动刷新 Emby（仅写入有变化的条目后）","VSwitch",{}),
+            ("auto_paths","自动识别 Emby 路径（手动映射优先）","VSwitch",{}),
             ("emby_name","MP 中的 Emby 服务器名称（只有一台可留空）","VTextField",{}),
             ("emby_paths","路径映射，每行 /MP目录 => /Emby目录，路径相同可留空","VTextarea",{}),
             ("test_path","测试映射用的 MP 媒体文件完整路径","VTextField",{}),
@@ -536,8 +539,23 @@ class LocalNfoRefresh(_PluginBase):
             ("notify_emby","摘要显示 Emby 刷新结果","VSwitch",{}),
             ("notify_backup","摘要显示备份占用和清理结果","VSwitch",{}),
             ("action","保存后执行一次","VSelect",{"items":["","仅预览","立即写入","测试通知","测试路径映射","重置轮询进度","测试 TMDB 连接","重试 Emby 刷新","撤销最近批次"]})]
-        nodes = [{"component":comp,"props":dict(props, model=name, label=label)} for name,label,comp,props in fields]
-        return [{"component":"VForm","content":nodes}], dict(filter_system=True, filter_extra=True, exclude_dirs="", test_path="", backup_action="", backup=True, auto_clean=True, backup_dir="", keep_days=7, keep_batches=10, keep_mb=500,
+        controls = {name: {"component":comp,"props":dict(props, model=name, label=label)}
+                    for name,label,comp,props in fields}
+        def group(keys):
+            return [controls.pop(key) for key in keys.split()]
+        nodes = group("enabled write action cron limit rotate title plot roots exclude_dirs emby_sync auto_paths notify")
+        panels = []
+        for title, keys in [
+            ("识别、过滤与 TMDB", "filter_system filter_extra protect recent cycle pattern create token fallback mapping"),
+            ("Emby 连接与路径测试", "emby_name emby_paths test_path test_emby emby_url emby_key"),
+            ("备份与清理", "backup backup_action backup_dir auto_clean keep_days keep_batches keep_mb"),
+            ("通知详情", "preview_notice notify_mode notify_details notify_limit notify_compare notify_emby notify_backup")]:
+            panels.append({"component":"VExpansionPanel", "content":[
+                {"component":"VExpansionPanelTitle","text":title},
+                {"component":"VExpansionPanelText","props":{"eager":True},"content":group(keys)}]})
+        nodes.append({"component":"VExpansionPanels","content":panels})
+        nodes.extend(controls.values())
+        return [{"component":"VForm","content":nodes}], dict(auto_paths=True, filter_system=True, filter_extra=True, exclude_dirs="", test_path="", backup_action="", backup=True, auto_clean=True, backup_dir="", keep_days=7, keep_batches=10, keep_mb=500,
                 emby_sync=False, test_emby=False, enabled=False, write=False, title=modes[0],
                 plot=modes[0], cron="30 4 * * *", limit="", rotate=False, recent=0, cycle=7, protect=False, pattern="", create=False, notify=False,
                 preview_notice=True, notify_mode=MODES[0], notify_details=True, notify_limit=10, notify_compare=True,
