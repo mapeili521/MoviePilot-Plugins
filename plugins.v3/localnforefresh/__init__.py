@@ -10,7 +10,7 @@ import requests
 from apscheduler.triggers.cron import CronTrigger
 from lxml import etree
 
-from app.core.config import settings
+from app.sdk.config import settings
 from app.sdk import scheduler
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
@@ -20,11 +20,17 @@ from .emby import Emby, EmbyError
 from .core import EXT, atomic, digest, identify, placeholder, priority, update
 
 
+class TmdbError(ValueError):
+    def __init__(self, reason, stop=True):
+        super().__init__(reason)
+        self.stop = stop
+
+
 class LocalNfoRefresh(_PluginBase):
     plugin_name = "本地 NFO 标题与简介更新"
     plugin_desc = "预览、修复或覆盖电影和分集标题与简介，定时复查缺失资料。"
     plugin_icon = "https://raw.githubusercontent.com/mapeili521/MoviePilot-Plugins/main/icons/LocalNfoRefresh.png"
-    plugin_version = "0.4.2"
+    plugin_version = "0.4.3"
     plugin_author = "mapeili521"
     author_url = "https://github.com/mapeili521"
     plugin_config_prefix = "localnforefresh_"
@@ -81,6 +87,10 @@ class LocalNfoRefresh(_PluginBase):
         logger.info(f"[本地NFO] 开始 {action}")
         try:
             cfg = dict(self.cfg)
+            if action == "测试 TMDB 连接":
+                self.lookup("movie/550", cfg)
+                rows.append("TMDB 测试成功，已查询电影 550。分集匹配请使用仅预览。")
+                return
             if action == "测试 Emby 连接":
                 names = Emby(cfg).libraries()
                 rows.append(f"Emby 连接成功，{len(names)} 个媒体库：" + "、".join(names))
@@ -213,18 +223,12 @@ class LocalNfoRefresh(_PluginBase):
                     delay = min(cycle, max(86400, previous.get("delay", 0) * 2))
                 else:
                     delay = cycle
-            except requests.HTTPError as exc:
-                code = exc.response.status_code
-                logger.warning(f"{label} TMDB HTTP {code}")
-                rows.append(f"{key}：TMDB HTTP {code}")
+            except TmdbError as exc:
+                logger.warning(f"{label} {exc}")
+                rows.append(f"{key}：{exc}")
                 errors += 1
-                if code in (401, 403, 429) or code >= 500:
+                if exc.stop:
                     break
-            except requests.RequestException:
-                logger.warning(f"{label} TMDB 网络异常，本轮提前结束")
-                rows.append("TMDB 网络异常，下次再试")
-                errors += 1
-                break
             except (ValueError, TypeError, OSError, etree.XMLSyntaxError) as exc:
                 errors += 1
                 logger.warning(f"{label} {stage}失败：{exc}")
@@ -284,11 +288,21 @@ class LocalNfoRefresh(_PluginBase):
         rows.append(f"Emby 已提交 {len(submitted)} 项，队列剩余 {len(queue)} 项")
 
     def lookup(self, endpoint, cfg, pattern=None):
-        token = cfg.get("token") or getattr(settings, "TMDB_API_KEY", "")
+        custom = (cfg.get("token") or "").strip()
+        token = custom or getattr(settings, "TMDB_API_KEY", "")
         if hasattr(token, "get_secret_value"):
             token = token.get_secret_value()
+        token = re.sub(r"^Bearer\s+", "", (token or "").strip(), flags=re.I)
         if not token:
-            raise ValueError("请配置 TMDB API Key 或 Read Access Token")
+            raise TmdbError("缺少 TMDB 凭据")
+        domain = (getattr(settings, "TMDB_API_DOMAIN", "") or "api.themoviedb.org").strip().rstrip("/")
+        domain = domain.removeprefix("https://").removesuffix("/3")
+        if not re.fullmatch(r"[a-zA-Z0-9.-]+(?::[0-9]{1,5})?", domain):
+            raise TmdbError("请检查 MP 的 TMDB API 域名格式")
+        proxies = getattr(settings, "PROXY", None)
+        source = "插件" if custom else "MP"
+        route = "已配置" if proxies else "未配置"
+        logger.info(f"[本地NFO] TMDB {domain}，MP 代理{route}，凭据来源 {source}")
         result = {"title": "", "plot": ""}
         for lang in dict.fromkeys(["zh-CN", cfg.get("fallback") or "zh-CN"]):
             params = {"language": lang}
@@ -297,10 +311,29 @@ class LocalNfoRefresh(_PluginBase):
                 params["api_key"] = token
             else:
                 headers["Authorization"] = "Bearer " + token
-            resp = requests.get("https://api.themoviedb.org/3/" + endpoint, params=params,
-                                headers=headers, timeout=(5, 15))
-            resp.raise_for_status()
-            obj = resp.json()
+            try:
+                resp = requests.get(f"https://{domain}/3/{endpoint}", params=params,
+                                    headers=headers, timeout=(5, 15), proxies=proxies,
+                                    allow_redirects=False)
+            except requests.exceptions.ProxyError:
+                raise TmdbError("TMDB 代理连接失败") from None
+            except requests.exceptions.SSLError:
+                raise TmdbError("TMDB TLS 证书或握手失败") from None
+            except requests.Timeout:
+                raise TmdbError("TMDB 请求超时") from None
+            except requests.RequestException as exc:
+                raise TmdbError(f"TMDB 连接异常 {type(exc).__name__}") from None
+            code = resp.status_code
+            if code != 200:
+                reason = {401:"凭据无效", 403:"访问被拒绝", 404:"条目不存在，请核对 ID 和季集号",
+                          429:"请求过于频繁"}.get(code, "接口响应异常")
+                raise TmdbError(f"TMDB HTTP {code} {reason}", stop=code != 404)
+            try:
+                obj = resp.json()
+            except ValueError:
+                raise TmdbError("TMDB 返回非 JSON 内容，请检查 API 域名和代理") from None
+            if not isinstance(obj, dict) or not obj.get("id"):
+                raise TmdbError("TMDB 响应缺少条目 ID")
             for f, val in (("title", obj.get("name") or obj.get("title")), ("plot", obj.get("overview"))):
                 if not result[f] and val and not placeholder(val, pattern):
                     result[f] = val
@@ -402,7 +435,7 @@ class LocalNfoRefresh(_PluginBase):
             ("keep_batches","最多保留批次","VTextField",{"type":"number","min":1}),
             ("keep_mb","备份容量上限（MiB）","VTextField",{"type":"number","min":1}),
             ("notify","通过 MP 发送运行摘要","VSwitch",{}),
-            ("action","保存后执行一次","VSelect",{"items":["","仅预览","立即写入","重试 Emby 刷新","撤销最近批次"]})]
+            ("action","保存后执行一次","VSelect",{"items":["","仅预览","立即写入","测试 TMDB 连接","重试 Emby 刷新","撤销最近批次"]})]
         nodes = [{"component":comp,"props":dict(props, model=name, label=label)} for name,label,comp,props in fields]
         return [{"component":"VForm","content":nodes}], dict(backup_action="", backup=True, auto_clean=True, backup_dir="", keep_days=7, keep_batches=10, keep_mb=500,
                 emby_sync=False, test_emby=False, enabled=False, write=False, title=modes[0],
