@@ -25,7 +25,7 @@ class Notice:
         failed = bool(self.errors or self.stopped)
         if self.action == "测试通知":
             return result
-        preview = self.action == "仅预览" or (self.action == "定时复查" and not cfg.get("write"))
+        preview = self.action in ("仅预览", "强制全库预览", "只读核查缺失简介") or (self.action == "定时复查" and not cfg.get("write"))
         if not cfg.get("notify") or not (preview and cfg.get("preview_notice", True) or {
             MODES[0]: updated or failed, MODES[1]: updated,
             MODES[2]: failed, MODES[3]: True

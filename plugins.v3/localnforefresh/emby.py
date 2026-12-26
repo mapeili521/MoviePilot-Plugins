@@ -96,7 +96,7 @@ class Emby:
         except Exception:
             raise EmbyError("Emby 网络连接失败") from None
         if not 200 <= response.status_code < 300:
-            raise EmbyError(f"Emby HTTP {response.status_code}")
+            raise EmbyError(f"Emby HTTP {response.status_code} {method} {route}")
         if method == "GET":
             try:
                 return response.json()
@@ -150,5 +150,5 @@ class Emby:
         if not item_id.isdecimal():
             raise EmbyError("条目 ID 无效")
         self.call("POST", f"/Items/{item_id}/Refresh", Recursive="false",
-                  MetadataRefreshMode="Default", ImageRefreshMode="None",
+                  MetadataRefreshMode="Default", ImageRefreshMode="ValidationOnly",
                   ReplaceAllMetadata="false", ReplaceAllImages="false")

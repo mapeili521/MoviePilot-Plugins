@@ -15,6 +15,7 @@ from app.sdk import scheduler
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 
+from .audit import audit
 from .backups import limits, location, maintain, records, ID
 from .notice import Notice, MODES
 from .emby import Emby, EmbyError, mapped_path
@@ -31,7 +32,7 @@ class LocalNfoRefresh(_PluginBase):
     plugin_name = "本地 NFO 标题与简介更新"
     plugin_desc = "预览、修复或覆盖电影和分集标题与简介，定时复查缺失资料。"
     plugin_icon = "https://raw.githubusercontent.com/mapeili521/MoviePilot-Plugins/main/icons/LocalNfoRefresh.png"
-    plugin_version = "0.7.0"
+    plugin_version = "0.8.0"
     plugin_author = "mapeili521"
     author_url = "https://github.com/mapeili521"
     plugin_config_prefix = "localnforefresh_"
@@ -89,7 +90,7 @@ class LocalNfoRefresh(_PluginBase):
         logger.info(f"[本地NFO] 开始 {action}")
         try:
             cfg = dict(self.cfg)
-            if action == "测试路径映射":
+            if action in ("测试路径映射", "测试单条 Emby 刷新"):
                 source = (cfg.get("test_path") or "").strip()
                 if not Path(source).is_absolute() or ".." in Path(source).parts:
                     raise ValueError("请填写 MP 中的媒体文件绝对路径")
@@ -105,12 +106,15 @@ class LocalNfoRefresh(_PluginBase):
                     finally:
                         rows.append("最终查询路径 " + client.target)
                     rows.append("唯一匹配 Emby ID " + item_id)
+                    if action == "测试单条 Emby 刷新":
+                        client.refresh(item_id)
+                        rows.append("Emby 已接受刷新请求 ID=" + item_id)
                 return
             if action == "测试通知":
                 rows.append("测试通知 · 收到此消息说明当前渠道可达。")
                 return
             if action == "重置轮询进度":
-                for name in ("rotation_preview", "rotation_write"):
+                for name in ("rotation_preview", "rotation_write", "smart_preview", "smart_write"):
                     self.save_data(name, {})
                 rows.append("已重置预览和写入的全库轮询进度")
                 return
@@ -127,6 +131,9 @@ class LocalNfoRefresh(_PluginBase):
                 notice.backup = rows[-1].split(" · ")[-1]
                 return
             roots = media_roots(cfg.get("roots"))
+            if action in ("预览历史缓存 NFO", "隔离已预览缓存 NFO"):
+                self.cache_files(cfg, roots, rows, action.startswith("隔离"))
+                return
             if action == "重试 Emby 刷新":
                 self.refresh_batch(cfg, roots, rows, self.generation, notice)
             elif action == "撤销最近批次":
@@ -171,6 +178,39 @@ class LocalNfoRefresh(_PluginBase):
             finally:
                 self.lock.release()
 
+    def cache_files(self, cfg, roots, rows, apply):
+        # Only newly created sidecars with an intact journal and identical content qualify.
+        backup = self.backup_root(cfg)
+        approved = self.get_data("cache_preview") or {}
+        selected = {}
+        if backup.is_dir():
+            for folder in backup.iterdir():
+                for journal in records(folder) or ():
+                    if journal.suffix != ".json":
+                        continue
+                    rec = json.loads(journal.read_text(encoding="utf-8"))
+                    path = Path(rec["path"])
+                    if (rec["existed"] or path.parent.name != ".@__thumb"
+                            or path.resolve() != path or not path.is_file()
+                            or not any(path.is_relative_to(r) for r in roots)):
+                        continue
+                    if digest(path.read_bytes()) == rec["after"]:
+                        selected[str(path)] = rec["after"]
+        count = 0
+        for name, expected in selected.items():
+            path = Path(name)
+            if apply:
+                if approved.get(name) != expected or path.resolve() != path or digest(path.read_bytes()) != expected:
+                    continue
+                target = path.with_suffix(".nfo.quarantine-" + uuid.uuid4().hex)
+                path.rename(target)
+                rows.append("已隔离 " + str(target))
+            else:
+                rows.append("可隔离 " + name)
+            count += 1
+        self.save_data("cache_preview", {} if apply else selected)
+        rows.append(("已隔离" if apply else "预览可隔离") + f" {count} 个缓存 NFO，仅含凭据完整且由插件新建的文件")
+
     def clean_queue(self, filters):
         queue = self.get_data("emby_queue") or {}
         kept = {k:v for k,v in queue.items() if not filters.builtin(Path(k))}
@@ -182,15 +222,15 @@ class LocalNfoRefresh(_PluginBase):
 
     def scan(self, cfg, roots, action, rows, notice):
         generation = self.generation
-        preview = action == "仅预览" or (action == "定时复查" and not cfg.get("write"))
+        preview = action in ("仅预览", "强制全库预览") or (action == "定时复查" and not cfg.get("write"))
         filters = MediaFilter(cfg)
-        queue, removed = self.clean_queue(filters)
+        queue, removed = ({}, 0) if action == "只读核查缺失简介" else self.clean_queue(filters)
         skipped_dirs = skipped_files = 0
         state = self.get_data("queue") or {}
         mappings = json.loads(cfg.get("mapping") or "{}")
         now = time.time()
         candidates = {}
-        mode = "仅预览" if preview else "正式写入"
+        mode = "只读核查" if action == "只读核查缺失简介" else "仅预览" if preview else "正式写入"
         scan_errors = []
         def walk_error(exc):
             scan_errors.append(exc.filename)
@@ -219,21 +259,48 @@ class LocalNfoRefresh(_PluginBase):
             raise ValueError("优先天数或复查周期不合法")
         expression = (cfg.get("pattern") or "").strip()
         pattern = re.compile(expression, re.I) if expression else None
+        if action == "只读核查缺失简介":
+            def emit(line):
+                logger.info("[本地NFO] 简介核查 " + line)
+                rows.append(line)
+            counts = audit(candidates, roots, mappings, pattern,
+                           lambda route, lang: self.lookup(route, cfg, raw_lang=lang),
+                           emit, lambda: generation == self.generation)
+            if counts["未核实"] or counts["识别失败"]:
+                notice.errors.append("简介核查未全部完成，请查看插件日志")
+            notice.summary = "只读简介核查，" + "，".join(f"{k} {counts[k]}" for k in
+                ("三语均空", "有简介", "未核实", "识别失败")) + f"，目录错误 {len(scan_errors)}"
+            emit(notice.summary)
+            return
+        smart = cfg.get("smart") and action == "定时复查"
+        if smart:
+            smart_slot = "smart_preview" if preview else "smart_write"
+            state = self.get_data(smart_slot) or {}
+            cycle = 30 * 86400
         pending = sorted(priority(p, state, now, days, cycle) for p in candidates)
         cache = {}
         batch = uuid.uuid4().hex
         modes = {f: cfg.get(f, "修复占位") for f in ("title", "plot")}
         eligible, planned = scan_counts(pending, action, cfg.get("limit"))
+        if smart:
+            eligible = sum(not row[0] for row in pending)
+            planned = min(planned, eligible)
         rotation = None
         work = [entry[-1] for entry in pending[:planned]]
-        if cfg.get("rotate") and str(cfg.get("limit") or "").strip():
+        if action == "强制全库预览":
+            work = [entry[-1] for entry in pending]
+            planned = len(work)
+        elif not smart and cfg.get("rotate") and str(cfg.get("limit") or "").strip():
             slot = "rotation_preview" if preview else "rotation_write"
             rotation = Rotation(pending, self.get_data(slot) or {}, int(cfg["limit"]), bool(scan_errors))
             work = rotation.work
             planned = len(work)
         logger.info(f"[本地NFO] 发现 {len(pending)} 个文件，本轮计划 {planned}，全库轮询 {bool(rotation)}")
         changed = waiting = errors = total = matched = written = unchanged = 0
+        missing_plot = missing_title = no_plot = 0
         for key in work:
+            changes = {}
+            unknown = False
             before = errors
             previous = state.get(key, {})
             if generation != self.generation or total >= planned:
@@ -254,6 +321,14 @@ class LocalNfoRefresh(_PluginBase):
                 logger.info(f"{label} TMDB 匹配成功 {endpoint}")
                 changes = update(root, cache[endpoint], modes, pattern, cfg.get("protect"))
                 unknown = any(modes[f] != "保留" and placeholder(root.findtext(f) or "", pattern) for f in modes)
+                plot_gap = placeholder(root.findtext("plot") or "", pattern)
+                title_gap = placeholder(root.findtext("title") or "", pattern)
+                missing_plot += int(plot_gap)
+                missing_title += int(title_gap)
+                no_plot += int(plot_gap and not cache[endpoint].get("plot"))
+                if plot_gap:
+                    reason = "配置语言无有效简介" if not cache[endpoint].get("plot") else "有简介，策略未采用"
+                    logger.info(f"{label} 简介待补：{reason}")
                 if changes:
                     fields = "、".join({"title":"标题", "plot":"简介"}[f] for f in changes)
                     if preview:
@@ -305,19 +380,30 @@ class LocalNfoRefresh(_PluginBase):
                 reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
                 notice.errors.append(f"{Path(key).name}：{stage}失败 {reason[:80]}")
                 rows.append(f"{key}：{stage}失败：{exc}")
-            if rotation:
+            if smart:
+                streak = previous.get("streak", 0) + 1 if unknown and not changes and errors == before else 0
+                days_due = (7 if streak >= 7 else 3 if streak >= 3 else 1) if unknown else 30
+                state[key] = dict(due=now + (0 if errors > before else days_due * 86400), streak=streak)
+                if total % 25 == 0:
+                    self.save_data(smart_slot, state)
+            elif rotation:
                 rotation.mark(key, errors > before)
                 if total % 25 == 0:
                     self.save_data(slot, rotation.records)
             elif not preview or action == "定时复查":
                 state[key] = dict(due=now + delay, delay=delay)
-        if rotation:
+        if smart:
+            self.save_data(smart_slot, {k:v for k,v in state.items() if k in candidates or scan_errors})
+        elif rotation:
             self.save_data(slot, rotation.records)
         elif not preview or action == "定时复查":
             self.save_data("queue", {k:v for k,v in state.items() if k in candidates or scan_errors})
         summary = (f"{mode} 检查 {total}/{planned}，TMDB 匹配 {matched}，差异 {changed}，"
-                   f"写入成功 {written}，未更新 {unchanged}，待补 {waiting}，异常 {errors}，"
+                   f"写入成功 {written}，未更新 {unchanged}，待补 {waiting}，扫描异常 {errors}，"
                    f"目录错误 {len(scan_errors)}，未处理 {planned-total}")
+        if generation != self.generation:
+            notice.stopped = True
+        summary += f"，处理后缺标题 {missing_title}，缺简介 {missing_plot}，其中远端无有效简介 {no_plot}"
         summary += f"，跳过目录 {skipped_dirs}，过滤辅助文件 {skipped_files}，移除缓存重试 {removed}"
         if rotation:
             summary += "，" + ("可读目录范围，" if scan_errors else "") + rotation.report()
@@ -339,10 +425,12 @@ class LocalNfoRefresh(_PluginBase):
         client = Emby(cfg)
         mappings = json.loads(cfg.get("mapping") or "{}")
         submitted = set()
-        processed = 0
+        failed = cancelled = processed = 0
         for key, task in list(queue.items()):
             if generation != self.generation or processed >= 100:
                 break
+            if task.get("tries", 0) >= 3 and notice.action != "重试 Emby 刷新":
+                continue
             if filters.blocked(Path(key)):
                 continue
             if not cfg.get("emby_sync") and not (task["item"] and cfg.get("emby_url") and cfg.get("emby_key")):
@@ -353,7 +441,10 @@ class LocalNfoRefresh(_PluginBase):
                     continue
                 processed += 1
                 if path.is_symlink() or not path.is_file() or digest(path.read_bytes()) != task["after"]:
-                    rows.append("已取消过期刷新：" + key)
+                    cancelled += 1
+                    why = "符号链接" if path.is_symlink() else "文件缺失" if not path.is_file() else "NFO 摘要变化"
+                    rows.append(f"已取消过期刷新 {why}：{key}")
+                    logger.info("[本地NFO] " + rows[-1])
                 else:
                     item = str(mappings.get(key, {}).get("emby_id") or "") or client.resolve(key)
                     if generation != self.generation:
@@ -365,19 +456,35 @@ class LocalNfoRefresh(_PluginBase):
                     rows.append(f"Emby 已接受刷新请求 {item}：{key}")
                 del queue[key]
             except (EmbyError, OSError) as exc:
-                target = getattr(client, "target", key)
-                logger.warning(f"[本地NFO] Emby 下批重试 {key} => {target}：{exc}")
-                rows.append(f"Emby 下批重试 {key}：{exc}")
-                notice.errors.append(f"{Path(key).name}：Emby 重试 {exc if isinstance(exc, EmbyError) else '文件访问失败'}")
+                failed += 1
+                task["tries"] = task.get("tries", 0) + 1
+                status = "暂停自动重试" if task["tries"] >= 3 else "下批重试"
+                msg = f"Emby {status} 第{task['tries']}次 {Path(key).name}：{exc if isinstance(exc, EmbyError) else '文件访问失败'}"
+                logger.warning(f"[本地NFO] {msg} {key} => {getattr(client,'target',key)}")
+                rows.append(msg)
+                notice.errors.append(msg)
                 queue[key] = queue.pop(key)
-                if str(exc) in ("Emby HTTP 401", "Emby HTTP 403", "Emby HTTP 429", "Emby 网络连接失败"):
+                if str(exc).startswith(("Emby HTTP 401", "Emby HTTP 403", "Emby HTTP 429", "Emby 网络连接失败")):
                     break
             finally:
                 self.save_data("emby_queue", queue)
-        notice.emby = f"Emby 已提交 {len(submitted)} 项，队列剩余 {len(queue)} 项"
+        notice.emby = f"Emby 已提交 {len(submitted)} 项，失败 {failed}，取消 {cancelled}，队列剩余 {len(queue)}，暂停 {sum(t.get('tries', 0)>=3 for t in queue.values())}"
         rows.append(notice.emby)
 
-    def lookup(self, endpoint, cfg, pattern=None):
+    def lookup(self, endpoint, cfg, pattern=None, raw_lang=None):
+        generation = self.generation
+        for wait in (5, 15, 30, None):
+            try:
+                return self._lookup(endpoint, cfg, pattern, raw_lang)
+            except TmdbError as exc:
+                if not wait or not re.search(r"代理连接失败|TLS|超时|连接异常|HTTP 5[0-9]{2}", str(exc)):
+                    raise
+                logger.warning(f"[本地NFO] {exc}，{wait} 秒后重试 {endpoint}")
+                time.sleep(wait)
+                if generation != self.generation:
+                    raise TmdbError("配置变化，停止重试") from None
+
+    def _lookup(self, endpoint, cfg, pattern, raw_lang):
         custom = (cfg.get("token") or "").strip()
         token = custom or getattr(settings, "TMDB_API_KEY", "")
         if hasattr(token, "get_secret_value"):
@@ -394,7 +501,7 @@ class LocalNfoRefresh(_PluginBase):
         route = "已配置" if proxies else "未配置"
         logger.info(f"[本地NFO] TMDB {domain}，MP 代理{route}，凭据来源 {source}")
         result = {"title": "", "plot": ""}
-        for lang in dict.fromkeys(["zh-CN", cfg.get("fallback") or "zh-CN"]):
+        for lang in ([raw_lang] if raw_lang else dict.fromkeys(["zh-CN", cfg.get("fallback") or "zh-CN"])):
             params = {"language": lang}
             headers = {}
             if len(token) == 32:
@@ -424,6 +531,8 @@ class LocalNfoRefresh(_PluginBase):
                 raise TmdbError("TMDB 返回非 JSON 内容，请检查 API 域名和代理") from None
             if not isinstance(obj, dict) or not obj.get("id"):
                 raise TmdbError("TMDB 响应缺少条目 ID")
+            if raw_lang:
+                return obj
             for f, val in (("title", obj.get("name") or obj.get("title")), ("plot", obj.get("overview"))):
                 if not result[f] and val and not placeholder(val, pattern):
                     result[f] = val
@@ -506,6 +615,7 @@ class LocalNfoRefresh(_PluginBase):
             ("title","标题策略","VSelect",{"items":modes}), ("plot","简介策略","VSelect",{"items":modes}),
             ("protect","保护较长的已有简介","VSwitch",{}),
             ("recent","优先检查最近修改的媒体（天，0 关闭）","VSelect",{"items":[0,7,15,30]}),
+            ("smart","智能定时复查（优先于轮询，按到期时间检查）","VSwitch",{}),
             ("rotate","全库轮询（填写每轮数量后生效，忽略复查间隔）","VSwitch",{}),
             ("cycle","完整条目复查间隔（1–365 天）","VTextField",{}),
             ("pattern","额外占位正则（完整匹配，多个用 | 分隔）","VTextField",{}),
@@ -538,12 +648,12 @@ class LocalNfoRefresh(_PluginBase):
             ("notify_compare","显示标题修改前后对比","VSwitch",{}),
             ("notify_emby","摘要显示 Emby 刷新结果","VSwitch",{}),
             ("notify_backup","摘要显示备份占用和清理结果","VSwitch",{}),
-            ("action","保存后执行一次","VSelect",{"items":["","仅预览","立即写入","测试通知","测试路径映射","重置轮询进度","测试 TMDB 连接","重试 Emby 刷新","撤销最近批次"]})]
+            ("action","保存后执行一次","VSelect",{"items":["","仅预览","只读核查缺失简介","预览历史缓存 NFO","隔离已预览缓存 NFO","强制全库预览","立即写入","测试单条 Emby 刷新","测试通知","测试路径映射","重置轮询进度","测试 TMDB 连接","重试 Emby 刷新","撤销最近批次"]})]
         controls = {name: {"component":comp,"props":dict(props, model=name, label=label)}
                     for name,label,comp,props in fields}
         def group(keys):
             return [controls.pop(key) for key in keys.split()]
-        nodes = group("enabled write action cron limit rotate title plot roots exclude_dirs emby_sync auto_paths notify")
+        nodes = group("enabled write action cron limit smart rotate title plot roots exclude_dirs emby_sync auto_paths notify")
         panels = []
         for title, keys in [
             ("识别、过滤与 TMDB", "filter_system filter_extra protect recent cycle pattern create token fallback mapping"),
@@ -555,7 +665,7 @@ class LocalNfoRefresh(_PluginBase):
                 {"component":"VExpansionPanelText","props":{"eager":True},"content":group(keys)}]})
         nodes.append({"component":"VExpansionPanels","content":panels})
         nodes.extend(controls.values())
-        return [{"component":"VForm","content":nodes}], dict(auto_paths=True, filter_system=True, filter_extra=True, exclude_dirs="", test_path="", backup_action="", backup=True, auto_clean=True, backup_dir="", keep_days=7, keep_batches=10, keep_mb=500,
+        return [{"component":"VForm","content":nodes}], dict(smart=False, auto_paths=True, filter_system=True, filter_extra=True, exclude_dirs="", test_path="", backup_action="", backup=True, auto_clean=True, backup_dir="", keep_days=7, keep_batches=10, keep_mb=500,
                 emby_sync=False, test_emby=False, enabled=False, write=False, title=modes[0],
                 plot=modes[0], cron="30 4 * * *", limit="", rotate=False, recent=0, cycle=7, protect=False, pattern="", create=False, notify=False,
                 preview_notice=True, notify_mode=MODES[0], notify_details=True, notify_limit=10, notify_compare=True,
